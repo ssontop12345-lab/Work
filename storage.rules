@@ -1,0 +1,25 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    
+    // CV uploads: PDF only, max size 5MB
+    match /cvs/{fileName} {
+      allow read: if true;
+      allow write: if request.resource.contentType == 'application/pdf'
+                   && request.resource.size < 5 * 1024 * 1024; // 5MB max
+    }
+
+    // Payment proofs: Images or PDF only, max size 5MB
+    match /payment_proofs/{fileName} {
+      allow write: if (request.resource.contentType.matches('image/.*') || request.resource.contentType == 'application/pdf')
+                   && request.resource.size < 5 * 1024 * 1024;
+      allow read: if true; // Allows getDownloadURL on client and Admin dashboard preview
+    }
+
+    // General admin assets
+    match /{allPaths=**} {
+      allow read: if true;
+      allow write: if request.auth != null;
+    }
+  }
+}

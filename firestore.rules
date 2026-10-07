@@ -1,0 +1,96 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper function: Strictly check if request is authenticated as the platform Admin
+    function isAdmin() {
+      return request.auth != null && request.auth.token.email == 'u8t5u7i9@gmail.com';
+    }
+
+    // Helper function: Authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // ADS COLLECTION
+    match /ads/{adId} {
+      // Anyone can read ads; visitors can browse and filter without logging in
+      allow read: if true;
+      
+      // Submitting an ad requires authenticated user (Google Sign-In), status starts pending
+      allow create: if isAuthenticated()
+                    && request.resource.data.status == 'pending'
+                    && request.resource.data.title is string
+                    && request.resource.data.description is string
+                    && request.resource.data.phone is string
+                    && request.resource.data.managementCode is string;
+
+      // Updating requires matching managementCode OR matching owner OR admin
+      allow update: if (resource.data.managementCode == request.resource.data.managementCode
+                        && request.resource.data.type == resource.data.type)
+                    || (isAuthenticated() && resource.data.userId == request.auth.uid)
+                    || isAdmin();
+
+      // Deletion is strictly restricted to Admin
+      allow delete: if isAdmin();
+    }
+
+    // USERS COLLECTION
+    match /users/{userId} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId) || isAdmin();
+      allow write: if (isAuthenticated() && request.auth.uid == userId) || isAdmin();
+    }
+
+    // APPLICATIONS COLLECTION
+    match /applications/{appId} {
+      allow read: if true;
+      allow create: if request.resource.data.applicantName is string
+                    && request.resource.data.applicantPhone is string
+                    && request.resource.data.adId is string;
+      allow update, delete: if isAdmin();
+    }
+
+    // BALANCES COLLECTION
+    match /balances/{code} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // PAYMENT RECORDS
+    match /paymentRecords/{paymentId} {
+      // Admin reviews payment records; users submit their pending payment proof
+      allow read: if isAdmin();
+      allow create: if request.resource.data.userName is string
+                    && request.resource.data.amount is number
+                    && request.resource.data.status == 'pending';
+      allow update, delete: if isAdmin();
+    }
+
+    // PUBLISH CODES
+    match /publishCodes/{codeId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // REPORTS COLLECTION
+    match /reports/{reportId} {
+      allow read: if isAdmin();
+      allow create: if request.resource.data.adId is string
+                    && request.resource.data.reason is string;
+      allow update, delete: if isAdmin();
+    }
+
+    // AUDIT LOGS
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // PLATFORM SETTINGS
+    match /settings/{settingId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "سوق الشغل",
+  "description": "منصة عراقية تجمع الباحثين عن عمل وأصحاب العمل في جميع محافظات العراق — دور على شغلك، أو لَگى موظفك",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+

@@ -1,0 +1,108 @@
+{
+  "entities": {
+    "Ad": {
+      "title": "Ad",
+      "description": "Job posting or Job seeker advertisement in Iraqi market",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["job", "seeker"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "expired"] },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "phone": { "type": "string" },
+        "rawPhone": { "type": "string" },
+        "province": { "type": "string" },
+        "district": { "type": "string" },
+        "jobType": { "type": "string" },
+        "managementCode": { "type": "string" },
+        "paymentStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "paymentOrderNumber": { "type": "string" },
+        "fee": { "type": "number" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userName": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "type", "status", "title", "description", "phone", "managementCode", "createdAt"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Registered platform user profile",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "photoURL": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "user"] },
+        "createdAt": { "type": "number" },
+        "lastLoginAt": { "type": "number" },
+        "adsCount": { "type": "number" }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "Application": {
+      "title": "Application",
+      "description": "Job application submission",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "adId": { "type": "string" },
+        "applicantName": { "type": "string" },
+        "applicantPhone": { "type": "string" },
+        "submittedAt": { "type": "number" }
+      },
+      "required": ["id", "adId", "applicantName", "applicantPhone"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Payment proof record for ad publishing fees",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "adId": { "type": "string" },
+        "userName": { "type": "string" },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "userName", "amount", "status"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Administrative actions audit log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "action": { "type": "string" },
+        "targetId": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["id", "action", "adminEmail", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/ads/{adId}": {
+      "schema": "Ad",
+      "description": "Public jobs and seeker ads collection"
+    },
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profiles and roles"
+    },
+    "/applications/{appId}": {
+      "schema": "Application",
+      "description": "Job applications"
+    },
+    "/paymentRecords/{paymentId}": {
+      "schema": "PaymentRecord",
+      "description": "Payment records for fee verification"
+    },
+    "/auditLogs/{logId}": {
+      "schema": "AuditLog",
+      "description": "System admin activity audit trail"
+    }
+  }
+}
