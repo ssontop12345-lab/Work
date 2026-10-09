@@ -8,6 +8,7 @@ import {
   Briefcase, 
   Search, 
   UserCheck, 
+  Users,
   PlusCircle, 
   ShieldCheck, 
   MapPin, 
@@ -15,7 +16,8 @@ import {
   Sparkles, 
   FileCheck2, 
   MessageCircle, 
-  AlertCircle 
+  AlertCircle,
+  ArrowLeft
 } from 'lucide-react';
 
 interface HomePageProps {
@@ -49,30 +51,37 @@ export const HomePage: React.FC<HomePageProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  // Load ads
-  const loadAds = async () => {
+  // Load ads with race-condition prevention
+  useEffect(() => {
+    let isCancelled = false;
     setLoading(true);
     setError('');
-    try {
-      const results = await fetchAds(activeMode, {
-        province,
-        district,
-        jobType,
-        searchQuery,
-        qualification,
-        experience
-      });
-      setAds(results);
-    } catch (err) {
-      console.error(err);
-      setError('حدث خطأ أثناء تحميل الإعلانات، يرجى المحاولة مرة أخرى.');
-    } finally {
-      setLoading(false);
-    }
-  };
 
-  useEffect(() => {
-    loadAds();
+    fetchAds(activeMode, {
+      province,
+      district,
+      jobType,
+      searchQuery,
+      qualification,
+      experience
+    })
+      .then((results) => {
+        if (!isCancelled) {
+          setAds(results);
+          setLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!isCancelled) {
+          console.error(err);
+          setError('حدث خطأ أثناء تحميل الإعلانات، يرجى المحاولة مرة أخرى.');
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      isCancelled = true;
+    };
   }, [activeMode, province, district, jobType, qualification, experience, searchQuery]);
 
   const handleResetFilters = () => {
@@ -96,89 +105,266 @@ export const HomePage: React.FC<HomePageProps> = ({
       )}
 
       {/* Hero Section */}
-      <section className="max-w-6xl mx-auto px-4 sm:px-6 pt-4 sm:pt-8 text-center space-y-5">
-        <div className="inline-flex items-center gap-1.5 bg-emerald-100/70 text-emerald-900 font-bold text-xs sm:text-sm px-3.5 py-1.5 rounded-full border border-emerald-200">
-          <Briefcase className="w-4 h-4 text-emerald-700" />
-          <span>منصة الوظائف والتشغيل العراقية الرسمية</span>
-        </div>
+      <section className="max-w-6xl mx-auto px-4 sm:px-6 pt-3 sm:pt-8 text-center">
+        {/* Mobile Hero (width <= 768px) */}
+        <div className="block md:hidden space-y-3">
+          {/* فوق العنوان سطر أخضر صغير: فرص عمل أقرب إليك */}
+          <p className="text-xs font-bold text-[#137A50]">
+            فرص عمل أقرب إليك
+          </p>
 
-        <h1 className="text-3xl sm:text-5xl font-black text-slate-900 tracking-tight leading-tight max-w-3xl mx-auto">
-          دور على شغلك، أو لَگى موظفك
-        </h1>
+          {/* العنوان: دور على شغلك، أو لَكَّى موظفك كبير وعريض بلون غامق، سطرين */}
+          <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight leading-tight">
+            دور على شغلك،<br />أو لَكَّى موظفك
+          </h1>
 
-        <p className="text-slate-600 text-sm sm:text-base max-w-2xl mx-auto leading-relaxed">
-          سوق الشغل يجمع الباحثين عن عمل وأصحاب العمل من جميع محافظات العراق في مكان واحد، بطريقة منظمة وبسيطة وبدون الحاجة لإنشاء حسابات أو كلمات مرور.
-        </p>
+          {/* الوصف تحته رمادي، سطرين كحد أقصى */}
+          <p className="text-xs text-slate-500 leading-relaxed max-w-sm mx-auto line-clamp-2">
+            سوق الشغل يجمع الباحثين عن عمل وأصحاب العمل من جميع محافظات العراق في مكان واحد وبطريقة بسيطة.
+          </p>
 
-        {/* Hero Action Buttons */}
-        <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-          <button
-            onClick={() => setActiveMode('job')}
-            className={`px-5 py-3 rounded-xl font-bold text-sm transition-all shadow-xs flex items-center gap-2 ${
-              activeMode === 'job'
-                ? 'bg-emerald-600 text-white shadow-emerald-200 ring-2 ring-emerald-600 ring-offset-2'
-                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
-            }`}
-          >
-            <Search className="w-4 h-4" />
-            <span>أبحث عن عمل</span>
-          </button>
+          {/* زرّان جنب بعض بعرض 50% لكل واحد وارتفاع 56px وحواف مدورة 16px */}
+          <div className="flex items-center gap-2.5 pt-1">
+            {/* أبحث عن عمل: خلفية خضراء وخط أبيض مع أيقونة بحث */}
+            <button
+              onClick={() => setActiveMode('job')}
+              className={`w-1/2 h-14 rounded-[16px] font-bold text-sm flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs ${
+                activeMode === 'job'
+                  ? 'bg-[#137A50] text-white ring-2 ring-[#137A50] ring-offset-2'
+                  : 'bg-[#137A50] text-white'
+              }`}
+            >
+              <Search className="w-4 h-4 stroke-[2.2]" />
+              <span>أبحث عن عمل</span>
+            </button>
 
-          <button
-            onClick={() => setActiveMode('seeker')}
-            className={`px-5 py-3 rounded-xl font-bold text-sm transition-all shadow-xs flex items-center gap-2 ${
-              activeMode === 'seeker'
-                ? 'bg-emerald-600 text-white shadow-emerald-200 ring-2 ring-emerald-600 ring-offset-2'
-                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
-            }`}
-          >
-            <UserCheck className="w-4 h-4" />
-            <span>لديّ وظيفة (أبحث عن موظف)</span>
-          </button>
+            {/* أبحث عن موظف: خلفية بيضاء وحدود خضراء فاتحة وخط أخضر مع أيقونة أشخاص */}
+            <button
+              onClick={() => setActiveMode('seeker')}
+              className={`w-1/2 h-14 rounded-[16px] font-bold text-sm flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs ${
+                activeMode === 'seeker'
+                  ? 'bg-white border-2 border-[#137A50] text-[#137A50] ring-2 ring-[#137A50]/20 ring-offset-1'
+                  : 'bg-white border border-emerald-300 text-[#137A50]'
+              }`}
+            >
+              <Users className="w-4 h-4 stroke-[2.2]" />
+              <span>أبحث عن موظف</span>
+            </button>
+          </div>
 
+          {/* تحتهم زر بعرض الصفحة كاملة "انشر إعلانك": خلفية رمادية فاتحة وخط غامق مع أيقونة حقيبة (لا يكون أسود) */}
           <button
             onClick={() => onNavigate('publish')}
-            className="px-5 py-3 rounded-xl font-bold text-sm bg-slate-900 hover:bg-black text-white transition-all shadow-xs flex items-center gap-2"
+            className="w-full h-12 rounded-[16px] bg-slate-100 hover:bg-slate-200 border border-slate-200/90 text-slate-800 font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-2xs"
           >
-            <PlusCircle className="w-4 h-4 text-emerald-400" />
-            <span>انشر إعلانك الآن</span>
+            <Briefcase className="w-4 h-4 text-slate-700" />
+            <span>انشر إعلانك</span>
           </button>
+
+          {/* تحت الأزرار صف مؤشرات ثقة صغير بثلاث عناصر مع أيقونات: مراجعة يدوية، كل المحافظات، 14 يوم */}
+          <div className="flex items-center justify-between px-3 text-[11px] font-medium text-slate-500 pt-2 pb-1">
+            <div className="flex items-center gap-1">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#137A50]" />
+              <span>مراجعة يدوية</span>
+            </div>
+            <span className="text-slate-300">·</span>
+            <div className="flex items-center gap-1">
+              <MapPin className="w-3.5 h-3.5 text-[#137A50]" />
+              <span>كل المحافظات</span>
+            </div>
+            <span className="text-slate-300">·</span>
+            <div className="flex items-center gap-1">
+              <Clock className="w-3.5 h-3.5 text-[#137A50]" />
+              <span>14 يوم</span>
+            </div>
+          </div>
+
+          {/* بطاقة توضيحية بخلفية خضراء فاتحة ودوائر ناعمة */}
+          <div className="relative overflow-hidden bg-gradient-to-br from-emerald-50 to-emerald-100/70 border border-emerald-200/70 rounded-2xl p-3.5 text-right shadow-2xs">
+            {/* دوائر ناعمة */}
+            <div className="absolute -left-4 -bottom-4 w-20 h-20 rounded-full bg-emerald-200/40 pointer-events-none" />
+            <div className="absolute -right-3 -top-3 w-16 h-16 rounded-full bg-emerald-200/30 pointer-events-none" />
+
+            {/* بطاقة بيضاء مائلة قليلاً بعنوان "فرصتك الجاية تبدأ هنا" وخطين رماديين كعنصر زخرفي */}
+            <div className="relative z-10 bg-white border border-emerald-100/90 rounded-xl p-3.5 shadow-xs transform -rotate-1 hover:rotate-0 transition-transform">
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <span className="text-xs font-black text-slate-800">فرصتك الجاية تبدأ هنا</span>
+                <span className="w-2 h-2 rounded-full bg-[#137A50]" />
+              </div>
+              <div className="space-y-1.5 mb-2.5">
+                <div className="h-1.5 w-4/5 bg-slate-100 rounded-full" />
+                <div className="h-1.5 w-3/5 bg-slate-100 rounded-full" />
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed font-medium">
+                منصة عراقية مباشرة تجمع أصحاب العمل والكوادر بدون وساطة وبمراجعة دقيقة.
+              </p>
+            </div>
+          </div>
         </div>
 
-        {/* Trust Badges Strip */}
-        <div className="pt-4 flex flex-wrap items-center justify-center gap-4 sm:gap-8 text-xs text-slate-500 font-medium">
-          <div className="flex items-center gap-1.5">
-            <ShieldCheck className="w-4 h-4 text-emerald-600" />
-            <span>مراجعة يدوية وتدقيق للإعلانات</span>
+        {/* Desktop Hero (width > 768px) */}
+        <div className="hidden md:block space-y-5">
+          <div className="inline-flex items-center gap-1.5 bg-emerald-100/70 text-emerald-900 font-bold text-xs sm:text-sm px-3.5 py-1.5 rounded-full border border-emerald-200">
+            <Briefcase className="w-4 h-4 text-emerald-700" />
+            <span>منصة الوظائف والتشغيل العراقية الرسمية</span>
           </div>
-          <span className="hidden sm:inline text-slate-300">·</span>
-          <div className="flex items-center gap-1.5">
-            <MapPin className="w-4 h-4 text-emerald-600" />
-            <span>يخدم جميع محافظات وأقضية العراق</span>
+
+          <h1 className="text-3xl sm:text-5xl font-black text-slate-900 tracking-tight leading-tight max-w-3xl mx-auto">
+            دور على شغلك، أو لَگى موظفك
+          </h1>
+
+          <p className="text-slate-600 text-sm sm:text-base max-w-2xl mx-auto leading-relaxed">
+            سوق الشغل يجمع الباحثين عن عمل وأصحاب العمل من جميع محافظات العراق في مكان واحد، بطريقة منظمة وبسيطة وبدون الحاجة لإنشاء حسابات أو كلمات مرور.
+          </p>
+
+          {/* Hero Action Buttons */}
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <button
+              onClick={() => setActiveMode('job')}
+              className={`px-5 py-3 rounded-xl font-bold text-sm transition-all shadow-xs flex items-center gap-2 cursor-pointer ${
+                activeMode === 'job'
+                  ? 'bg-emerald-600 text-white shadow-emerald-200 ring-2 ring-emerald-600 ring-offset-2'
+                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Search className="w-4 h-4" />
+              <span>أبحث عن عمل</span>
+            </button>
+
+            <button
+              onClick={() => setActiveMode('seeker')}
+              className={`px-5 py-3 rounded-xl font-bold text-sm transition-all shadow-xs flex items-center gap-2 cursor-pointer ${
+                activeMode === 'seeker'
+                  ? 'bg-emerald-600 text-white shadow-emerald-200 ring-2 ring-emerald-600 ring-offset-2'
+                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <UserCheck className="w-4 h-4" />
+              <span>لديّ وظيفة (أبحث عن موظف)</span>
+            </button>
+
+            <button
+              onClick={() => onNavigate('publish')}
+              className="px-5 py-3 rounded-xl font-bold text-sm bg-slate-900 hover:bg-black text-white transition-all shadow-xs flex items-center gap-2 cursor-pointer"
+            >
+              <PlusCircle className="w-4 h-4 text-emerald-400" />
+              <span>انشر إعلانك الآن</span>
+            </button>
           </div>
-          <span className="hidden sm:inline text-slate-300">·</span>
-          <div className="flex items-center gap-1.5">
-            <Clock className="w-4 h-4 text-emerald-600" />
-            <span>الإعلانات تنتهي تلقائياً بعد 14 يوم</span>
+
+          {/* Trust Badges Strip */}
+          <div className="pt-4 flex flex-wrap items-center justify-center gap-4 sm:gap-8 text-xs text-slate-500 font-medium">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-emerald-600" />
+              <span>مراجعة يدوية وتدقيق للإعلانات</span>
+            </div>
+            <span className="hidden sm:inline text-slate-300">·</span>
+            <div className="flex items-center gap-1.5">
+              <MapPin className="w-4 h-4 text-emerald-600" />
+              <span>يخدم جميع محافظات وأقضية العراق</span>
+            </div>
+            <span className="hidden sm:inline text-slate-300">·</span>
+            <div className="flex items-center gap-1.5">
+              <Clock className="w-4 h-4 text-emerald-600" />
+              <span>الإعلانات تنتهي تلقائياً بعد 14 يوم</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* قسم اختار طريقك */}
+      <section className="max-w-6xl mx-auto px-4 sm:px-6">
+        <div className="text-right mb-3 sm:mb-4">
+          <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
+            اختار طريقك
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+            حدد مسارك المناسب للوصول إلى الوظائف الشاغرة أو الكفاءات المؤهلة
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {/* بطاقة: أبحث عن عمل / شوف الوظائف */}
+          <div
+            onClick={() => {
+              setActiveMode('job');
+              const el = document.getElementById('browse-section');
+              if (el) el.scrollIntoView({ behavior: 'smooth' });
+            }}
+            className={`bg-white border rounded-[20px] p-4 sm:p-5 shadow-xs hover:shadow-md transition-all cursor-pointer flex flex-col justify-between group ${
+              activeMode === 'job' 
+                ? 'border-[#137A50] ring-1 ring-[#137A50]/20' 
+                : 'border-slate-200/80 hover:border-emerald-300'
+            }`}
+          >
+            <div className="flex items-start gap-3.5 mb-3">
+              <div className="w-12 h-12 rounded-xl bg-emerald-50 text-[#137A50] border border-emerald-100 flex items-center justify-center shrink-0">
+                <Briefcase className="w-6 h-6 stroke-[2.2]" />
+              </div>
+              <div className="flex-1 text-right">
+                <h3 className="text-base font-black text-slate-900 mb-1">
+                  أبحث عن عمل
+                </h3>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  استعرض الوظائف المتاحة في محافظتك وقدّم عليها مباشرة.
+                </p>
+              </div>
+            </div>
+            <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-[#137A50]">
+              <span>شوف الوظائف</span>
+              <ArrowLeft className="w-4 h-4 transition-transform group-hover:-translate-x-1" />
+            </div>
+          </div>
+
+          {/* بطاقة: لدي وظيفة / تصفح الباحثين */}
+          <div
+            onClick={() => {
+              setActiveMode('seeker');
+              const el = document.getElementById('browse-section');
+              if (el) el.scrollIntoView({ behavior: 'smooth' });
+            }}
+            className={`bg-white border rounded-[20px] p-4 sm:p-5 shadow-xs hover:shadow-md transition-all cursor-pointer flex flex-col justify-between group ${
+              activeMode === 'seeker' 
+                ? 'border-[#137A50] ring-1 ring-[#137A50]/20' 
+                : 'border-slate-200/80 hover:border-emerald-300'
+            }`}
+          >
+            <div className="flex items-start gap-3.5 mb-3">
+              <div className="w-12 h-12 rounded-xl bg-emerald-50 text-[#137A50] border border-emerald-100 flex items-center justify-center shrink-0">
+                <Users className="w-6 h-6 stroke-[2.2]" />
+              </div>
+              <div className="flex-1 text-right">
+                <h3 className="text-base font-black text-slate-900 mb-1">
+                  لدي وظيفة (أبحث عن موظف)
+                </h3>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  تصفح ملفات الكفاءات والكوادر الجاهزة للعمل وتواصل معهم.
+                </p>
+              </div>
+            </div>
+            <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-[#137A50]">
+              <span>تصفح الباحثين</span>
+              <ArrowLeft className="w-4 h-4 transition-transform group-hover:-translate-x-1" />
+            </div>
           </div>
         </div>
       </section>
 
       {/* Main Content Area */}
-      <section className="max-w-6xl mx-auto px-4 sm:px-6">
+      <section id="browse-section" className="max-w-6xl mx-auto px-4 sm:px-6">
         
         {/* Mode Indicator & Heading */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-          <div>
+          <div className="text-right">
             <h2 className="text-xl sm:text-2xl font-black text-slate-900 flex items-center gap-2">
               {activeMode === 'job' ? (
                 <>
-                  <Briefcase className="w-6 h-6 text-emerald-600" />
+                  <Briefcase className="w-6 h-6 text-[#137A50]" />
                   <span>فرص العمل المتاحة</span>
                 </>
               ) : (
                 <>
-                  <UserCheck className="w-6 h-6 text-emerald-600" />
+                  <Users className="w-6 h-6 text-[#137A50]" />
                   <span>باحثون عن عمل وسير ذاتية</span>
                 </>
               )}
@@ -190,7 +376,7 @@ export const HomePage: React.FC<HomePageProps> = ({
             </p>
           </div>
 
-          <div className="text-xs font-bold text-slate-500 bg-slate-100 px-3 py-1.5 rounded-lg self-start sm:self-auto">
+          <div className="hidden sm:inline-block text-xs font-bold text-slate-500 bg-slate-100 px-3 py-1.5 rounded-lg self-start sm:self-auto">
             {ads.length} {activeMode === 'job' ? 'فرصة عمل معتمدة' : 'باحث عن عمل'}
           </div>
         </div>
@@ -199,6 +385,7 @@ export const HomePage: React.FC<HomePageProps> = ({
         <FilterBar
           type={activeMode}
           searchQuery={searchQuery}
+          resultsCount={ads.length}
           province={province}
           district={district}
           jobType={jobType}
@@ -246,7 +433,7 @@ export const HomePage: React.FC<HomePageProps> = ({
             ) : (
               <>
                 <h3 className="text-base sm:text-lg font-bold text-slate-900">
-                  ماكو إعلانات منشورة حالياً.
+                  ماكو إعلانات منشورة حالياً
                 </h3>
                 <p className="text-xs text-slate-500 leading-relaxed max-w-md mx-auto">
                   كن أول من ينشر إعلاناً في منصة سوق الشغل لربط الكفاءات وأصحاب العمل في العراق.

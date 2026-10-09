@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Ad, PlatformSettings } from '../types';
-import { submitJobApplication, getBalance, submitPaymentRecord } from '../services/storageService';
+import { Ad, PlatformSettings, AppUser, UserWallet } from '../types';
+import { submitJobApplication, getBalance, submitPaymentRecord, isAdSaved, toggleSavedAd } from '../services/storageService';
+import { getUserWallet, payWithWallet } from '../services/walletService';
 import { PRICING_CONFIG, PRICING_COPY, getJobApplicationFee, formatIraqiDinar } from '../config/pricing';
 import { buildWhatsAppLink, validateIraqiPhone, generateOrderNumber } from '../utils/phoneUtils';
 import { ShareAdModal } from '../components/ShareAdModal';
@@ -25,7 +26,9 @@ import {
   Briefcase,
   DollarSign,
   GraduationCap,
-  Sparkles
+  Sparkles,
+  Bookmark,
+  Wallet
 } from 'lucide-react';
 
 interface JobDetailsPageProps {
@@ -34,6 +37,7 @@ interface JobDetailsPageProps {
   onReport: (ad: Ad) => void;
   onOpenPaymentModal: (type: 'apply_credit', code: string) => void;
   settings: PlatformSettings;
+  currentUser?: AppUser | null;
 }
 
 export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
@@ -41,11 +45,12 @@ export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
   onBack,
   onReport,
   onOpenPaymentModal,
-  settings
+  settings,
+  currentUser
 }) => {
   // Application Form States
-  const [applicantName, setApplicantName] = useState('');
-  const [applicantPhone, setApplicantPhone] = useState('');
+  const [applicantName, setApplicantName] = useState(currentUser?.displayName || '');
+  const [applicantPhone, setApplicantPhone] = useState(currentUser?.phoneNumber || '');
   const [qualification, setQualification] = useState('');
   const [experience, setExperience] = useState('');
   const [skills, setSkills] = useState('');
@@ -55,6 +60,11 @@ export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
   const [orderNumber, setOrderNumber] = useState('');
   const [copiedAccount, setCopiedAccount] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [isSaved, setIsSaved] = useState<boolean>(() => isAdSaved(ad.id, currentUser?.uid));
+
+  // Wallet payment state
+  const [userWallet, setUserWallet] = useState<UserWallet | null>(null);
+  const [useWalletPayment, setUseWalletPayment] = useState<boolean>(false);
 
   // Status states
   const [submitting, setSubmitting] = useState(false);
@@ -73,7 +83,15 @@ export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
 
   useEffect(() => {
     setOrderNumber(generateOrderNumber('APP'));
-  }, []);
+    if (currentUser?.uid) {
+      getUserWallet(currentUser.uid, currentUser.email).then((w) => {
+        setUserWallet(w);
+        if (w && w.balance >= applyFee) {
+          setUseWalletPayment(true);
+        }
+      });
+    }
+  }, [currentUser, applyFee]);
 
   // Check balance if user entered managementCode
   const checkSeekerBalance = async (code: string) => {
@@ -138,9 +156,50 @@ export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
 
     setSubmitting(true);
     try {
-      // If user has credits or managementCode with credit
+      // Option A: Pay directly from user wallet
+      if (useWalletPayment && currentUser?.uid) {
+        const payRes = await payWithWallet({
+          userId: currentUser.uid,
+          userEmail: currentUser.email,
+          amount: applyFee,
+          type: 'job_application',
+          referenceId: ad.id,
+          description: `تقديم على وظيفة: ${ad.title}`
+        });
+
+        if (!payRes.success) {
+          setErrorMessage(payRes.error || 'تعذر خصم الرسوم من المحفظة.');
+          setSubmitting(false);
+          return;
+        }
+
+        const res = await submitJobApplication({
+          adId: ad.id,
+          applicantUserId: currentUser.uid,
+          applicantName: applicantName.trim(),
+          applicantPhone: applicantPhone.trim(),
+          qualification: qualification.trim(),
+          experience: experience.trim(),
+          skills: skills.trim(),
+          notes: notes.trim(),
+          paidViaWallet: true
+        });
+
+        if (res.success && res.employerPhone) {
+          setAppliedSuccess(true);
+          setUnlockedPhone(res.employerPhone);
+          getUserWallet(currentUser.uid, currentUser.email).then(w => setUserWallet(w));
+          return;
+        } else {
+          setErrorMessage(res.error || 'تعذر تسجيل التقديم.');
+          return;
+        }
+      }
+
+      // Option B: If user has credits or managementCode with credit
       const res = await submitJobApplication({
         adId: ad.id,
+        applicantUserId: currentUser?.uid,
         managementCode: managementCode.trim(),
         applicantName: applicantName.trim(),
         applicantPhone: applicantPhone.trim(),
@@ -212,13 +271,31 @@ export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
           <span>العودة إلى قائمة الوظائف</span>
         </button>
 
-        <button
-          onClick={() => setShareModalOpen(true)}
-          className="inline-flex items-center gap-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 bg-emerald-50 border border-emerald-300 px-4 py-2 rounded-lg transition-colors shadow-2xs"
-        >
-          <Share2 className="w-4 h-4 text-emerald-600" />
-          <span>مشاركة الإعلان</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const newState = toggleSavedAd(ad.id, currentUser?.uid);
+              setIsSaved(newState);
+            }}
+            className={`inline-flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-lg border transition-colors shadow-2xs cursor-pointer ${
+              isSaved 
+                ? 'bg-amber-50 text-amber-700 border-amber-300' 
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <Bookmark className={`w-4 h-4 ${isSaved ? 'fill-amber-500 text-amber-500' : 'text-slate-400'}`} />
+            <span>{isSaved ? 'محفوظ' : 'حفظ الوظيفة'}</span>
+          </button>
+
+          <button
+            onClick={() => setShareModalOpen(true)}
+            className="inline-flex items-center gap-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 bg-emerald-50 border border-emerald-300 px-4 py-2 rounded-lg transition-colors shadow-2xs cursor-pointer"
+          >
+            <Share2 className="w-4 h-4 text-emerald-600" />
+            <span>مشاركة الإعلان</span>
+          </button>
+        </div>
       </div>
 
       {/* Main Details Card */}
@@ -548,45 +625,91 @@ export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
                 />
               </div>
 
-              {/* Upload Receipt or enter code */}
-              <div className="border border-dashed border-slate-300 rounded-xl p-3 bg-slate-50 space-y-2">
-                <label className="block text-[11px] font-bold text-slate-700">
-                  صورة وصل تحويل الـ {formatIraqiDinar(applyFee)} (Screenshot): *
-                </label>
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs px-3 py-1.5 rounded-lg cursor-pointer flex items-center gap-1 transition-colors">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{receiptFile ? 'تغيير الوصل' : 'رفع صورة الوصل'}</span>
-                    <input
-                      type="file"
-                      accept="image/*,application/pdf"
-                      onChange={handleReceiptUpload}
-                      className="hidden"
-                    />
-                  </label>
+              {/* Payment Option: Wallet Balance */}
+              {currentUser && (
+                <div className={`p-3.5 rounded-xl border text-xs transition-all ${
+                  useWalletPayment 
+                    ? 'border-[#137A50] bg-emerald-50/80 ring-2 ring-emerald-500/20' 
+                    : 'border-slate-200 bg-white'
+                }`}>
+                  <div className="flex items-center justify-between">
+                    <label className="flex items-center gap-2 cursor-pointer font-bold text-slate-900">
+                      <input
+                        type="checkbox"
+                        checked={useWalletPayment}
+                        onChange={(e) => setUseWalletPayment(e.target.checked)}
+                        disabled={(userWallet?.balance || 0) < applyFee}
+                        className="rounded text-[#137A50] focus:ring-emerald-500 w-4 h-4"
+                      />
+                      <Wallet className="w-4 h-4 text-[#137A50]" />
+                      <span>خصم رسوم التقديم ({formatIraqiDinar(applyFee)}) من رصيد محفظتي الفوري</span>
+                    </label>
 
-                  {receiptFile ? (
-                    <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1 truncate max-w-xs">
-                      <FileCheck2 className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">{receiptFile.name}</span>
+                    <span className="font-mono font-bold text-emerald-800 text-xs">
+                      المتاح: {(userWallet?.balance || 0).toLocaleString('ar-IQ')} د.ع
                     </span>
-                  ) : (
-                    <span className="text-[10px] text-slate-400">أو يمكنك استخدام رصيد تقديم مشحون مسبقاً بالأسفل</span>
-                  )}
-                </div>
+                  </div>
 
-                <div className="pt-1">
-                  <a
-                    href={adminWhatsAppUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] text-emerald-700 hover:text-emerald-800 font-semibold"
-                  >
-                    <MessageCircle className="w-3.5 h-3.5" />
-                    <span>إرسال الوصل للإدارة عبر واتساب (رقم الطلب: {orderNumber})</span>
-                  </a>
+                  {(userWallet?.balance || 0) < applyFee ? (
+                    <div className="mt-2 text-[11px] text-amber-700 flex items-center justify-between">
+                      <span>رصيدك الحالي غير كافٍ للخصم المباشر. يمكنك شحن الرصيد أو استخدام وصل تحويل أدناه.</span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenPaymentModal('apply_credit', '')}
+                        className="text-[#137A50] font-bold underline cursor-pointer mr-2 shrink-0"
+                      >
+                        شحن المحفظة
+                      </button>
+                    </div>
+                  ) : useWalletPayment ? (
+                    <p className="mt-1.5 text-[11px] text-emerald-700 font-medium">
+                      ✓ تفعيل فوري بدون الحاجة لرفع وصل تحويل. سيتم فتح رقم واتساب صاحب العمل فور الضغط على زر التقديم!
+                    </p>
+                  ) : null}
                 </div>
-              </div>
+              )}
+
+              {/* Upload Receipt or enter code (only needed if NOT paying via wallet) */}
+              {!useWalletPayment && (
+                <div className="border border-dashed border-slate-300 rounded-xl p-3 bg-slate-50 space-y-2">
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    صورة وصل تحويل الـ {formatIraqiDinar(applyFee)} (Screenshot): *
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs px-3 py-1.5 rounded-lg cursor-pointer flex items-center gap-1 transition-colors">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{receiptFile ? 'تغيير الوصل' : 'رفع صورة الوصل'}</span>
+                      <input
+                        type="file"
+                        accept="image/*,application/pdf"
+                        onChange={handleReceiptUpload}
+                        className="hidden"
+                      />
+                    </label>
+
+                    {receiptFile ? (
+                      <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1 truncate max-w-xs">
+                        <FileCheck2 className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{receiptFile.name}</span>
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-slate-400">أو يمكنك استخدام رصيد تقديم مشحون مسبقاً بالأسفل</span>
+                    )}
+                  </div>
+
+                  <div className="pt-1">
+                    <a
+                      href={adminWhatsAppUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] text-emerald-700 hover:text-emerald-800 font-semibold"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>إرسال الوصل للإدارة عبر واتساب (رقم الطلب: {orderNumber})</span>
+                    </a>
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-600 mb-1">

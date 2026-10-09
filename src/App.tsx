@@ -1,11 +1,13 @@
 import { useState, useEffect } from 'react';
 import { Navbar } from './components/Navbar';
 import { Footer } from './components/Footer';
+import { BottomNav } from './components/BottomNav';
 import { HomePage } from './pages/HomePage';
 import { JobDetailsPage } from './pages/JobDetailsPage';
 import { SeekerDetailsPage } from './pages/SeekerDetailsPage';
 import { PublishAdPage } from './pages/PublishAdPage';
 import { AdminPage } from './pages/AdminPage';
+import { AccountPage, AccountTab } from './pages/AccountPage';
 import { AboutPage } from './pages/AboutPage';
 import { TermsPage } from './pages/TermsPage';
 import { PrivacyPage } from './pages/PrivacyPage';
@@ -13,17 +15,19 @@ import { ContactPage } from './pages/ContactPage';
 import { ReportModal } from './components/ReportModal';
 import { ManualPaymentModal } from './components/ManualPaymentModal';
 import { ManageAdModal } from './components/ManageAdModal';
+import { GoogleAuthModal } from './components/GoogleAuthModal';
 import { Ad, PlatformSettings, AppUser } from './types';
 import { fetchSettings, fetchAdById } from './services/storageService';
-import { getCurrentLocalUser, checkIsAdmin, onAuthStateListener, signInWithGoogle, signOutUser } from './services/authService';
+import { getCurrentLocalUser, checkIsAdmin, onAuthStateListener, signInWithGoogle, signOutUser, logAuthDiagnostics } from './services/authService';
 import { INITIAL_SETTINGS } from './data/initialData';
 import { updateSeoMetadata } from './utils/seoUtils';
 import { AlertCircle, ArrowRight, Loader2 } from 'lucide-react';
 
 export default function App() {
   const [currentTab, setCurrentTab] = useState<
-    'home' | 'jobs' | 'seekers' | 'publish' | 'job-details' | 'seeker-details' | 'admin' | 'about' | 'terms' | 'privacy' | 'contact'
+    'home' | 'jobs' | 'seekers' | 'publish' | 'job-details' | 'seeker-details' | 'admin' | 'about' | 'terms' | 'privacy' | 'contact' | 'account'
   >('home');
+  const [accountSubTab, setAccountSubTab] = useState<AccountTab>('overview');
 
   const [selectedAd, setSelectedAd] = useState<Ad | null>(null);
   const [adLoading, setAdLoading] = useState(false);
@@ -41,6 +45,7 @@ export default function App() {
   const [reportAd, setReportAd] = useState<Ad | null>(null);
   const [manageModalOpen, setManageModalOpen] = useState(false);
   const [manageModalCode, setManageModalCode] = useState('');
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [paymentOperationType, setPaymentOperationType] = useState<'contact_credit' | 'apply_credit' | 'additional_publish'>('apply_credit');
@@ -61,6 +66,7 @@ export default function App() {
 
   // Initial load & route resolver
   useEffect(() => {
+    logAuthDiagnostics();
     fetchSettings().then(st => setSettings(st));
 
     const checkRoute = async () => {
@@ -150,8 +156,11 @@ export default function App() {
       }
 
       // Standard tabs navigation
-      if (['home', 'jobs', 'seekers', 'publish', 'about', 'terms', 'privacy', 'contact'].includes(hash)) {
+      if (['home', 'jobs', 'seekers', 'publish', 'account', 'about', 'terms', 'privacy', 'contact'].includes(hash)) {
         setCurrentTab(hash as any);
+        if (hash === 'account' && params.get('tab')) {
+          setAccountSubTab(params.get('tab') as AccountTab);
+        }
         setSelectedAd(null);
         setAdNotFoundMessage(null);
         updateSeoMetadata(null);
@@ -174,10 +183,16 @@ export default function App() {
     };
   }, []);
 
-  const handleNavigate = (tab: any) => {
+  const handleNavigate = (tab: any, params?: any) => {
     updateSeoMetadata(null);
     setSelectedAd(null);
     setAdNotFoundMessage(null);
+
+    if (tab === 'account') {
+      if (params?.tab) {
+        setAccountSubTab(params.tab as AccountTab);
+      }
+    }
 
     if (tab === 'admin') {
       const local = getCurrentLocalUser();
@@ -203,8 +218,8 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleGoogleLogin = async () => {
-    await signInWithGoogle();
+  const handleGoogleLogin = () => {
+    setAuthModalOpen(true);
   };
 
   const handleLogout = async () => {
@@ -258,7 +273,7 @@ export default function App() {
       />
 
       {/* Main Content Area */}
-      <main className="flex-1">
+      <main className="flex-1 pb-20 md:pb-0">
         {adLoading && (
           <div className="max-w-md mx-auto my-16 bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-4 shadow-xs">
             <Loader2 className="w-10 h-10 text-emerald-600 animate-spin mx-auto" />
@@ -333,6 +348,7 @@ export default function App() {
                 onReport={(ad) => setReportAd(ad)}
                 onOpenPaymentModal={handleOpenPayment}
                 settings={settings}
+                currentUser={currentUser}
               />
             )}
 
@@ -343,6 +359,7 @@ export default function App() {
                 onReport={(ad) => setReportAd(ad)}
                 onOpenPaymentModal={handleOpenPayment}
                 settings={settings}
+                currentUser={currentUser}
               />
             )}
 
@@ -361,6 +378,17 @@ export default function App() {
               />
             )}
 
+            {currentTab === 'account' && (
+              <AccountPage
+                initialTab={accountSubTab}
+                currentUser={currentUser}
+                onNavigate={handleNavigate}
+                onSelectAd={handleSelectAd}
+                onOpenManageModal={handleOpenManage}
+                settings={settings}
+              />
+            )}
+
             {currentTab === 'about' && <AboutPage />}
             {currentTab === 'terms' && <TermsPage />}
             {currentTab === 'privacy' && <PrivacyPage />}
@@ -371,6 +399,12 @@ export default function App() {
 
       {/* Global Footer */}
       <Footer onNavigate={handleNavigate} />
+
+      {/* Mobile Bottom Navigation */}
+      <BottomNav
+        currentTab={currentTab}
+        onNavigate={handleNavigate}
+      />
 
       {/* Global Modals */}
       <ReportModal
@@ -383,6 +417,7 @@ export default function App() {
         onClose={() => setPaymentModalOpen(false)}
         operationType={paymentOperationType}
         settings={settings}
+        currentUser={currentUser}
         defaultManagementCode={paymentTargetCode}
       />
 
@@ -391,6 +426,14 @@ export default function App() {
         onClose={() => setManageModalOpen(false)}
         initialCode={manageModalCode}
         onOpenPaymentModal={handleOpenPayment}
+      />
+
+      <GoogleAuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onSuccess={(user) => {
+          setCurrentUser(user);
+        }}
       />
 
     </div>

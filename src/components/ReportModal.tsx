@@ -14,10 +14,9 @@ export const ReportModal: React.FC<ReportModalProps> = ({ ad, onClose }) => {
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
 
-  if (!ad) return null;
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!ad) return;
     setSubmitting(true);
     try {
       await submitReport({
@@ -33,6 +32,8 @@ export const ReportModal: React.FC<ReportModalProps> = ({ ad, onClose }) => {
       setSubmitting(false);
     }
   };
+
+  if (!ad) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 overflow-y-auto">

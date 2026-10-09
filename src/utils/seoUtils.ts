@@ -9,10 +9,13 @@ export function updateSeoMetadata(ad?: Ad | null): void {
   if (ad) {
     const isJob = ad.type === 'job';
     const pageTitle = `${ad.title} — ${ad.province} | سوق الشغل`;
-    const cleanDesc = (ad.description || '')
+    const rawDesc = (ad.description || '')
       .replace(/[\r\n\t]+/g, ' ')
-      .trim()
-      .slice(0, 145);
+      .trim();
+    // Strip any phone numbers from public metadata preview
+    const cleanDesc = rawDesc
+      .replace(/(?:\+?964|00964)?0?7[3-9]\d{8}/g, '')
+      .slice(0, 140);
     const metaDesc = `${isJob ? 'فرصة عمل شاغرة:' : 'باحث عن عمل:'} ${ad.title} في محافظة ${ad.province} (${ad.district}). ${cleanDesc}...`;
     const canonicalUrl = `${origin}/job/${ad.id}`;
 

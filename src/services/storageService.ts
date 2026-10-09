@@ -1,11 +1,67 @@
-import { Ad, AdStatus, Application, AuditLog, BalanceRecord, PaymentRecord, PlatformSettings, PublishCode, Report, AppUser } from '../types';
+import { 
+  Ad, 
+  AdStatus, 
+  Application, 
+  ApplicationStatus,
+  AuditLog, 
+  BalanceRecord, 
+  PaymentRecord, 
+  PlatformSettings, 
+  PublishCode, 
+  Report, 
+  AppUser,
+  JobVacancyStatus,
+  UserModerationStatus,
+  ApplicantProfileSnapshot,
+  AppNotification
+} from '../types';
 import { INITIAL_ADS, INITIAL_PUBLISH_CODES, INITIAL_SETTINGS } from '../data/initialData';
-import { generateManagementCode, generatePublishCodeString, normalizeIraqiPhone, generateOrderNumber } from '../utils/phoneUtils';
+import { generateManagementCode, generatePublishCodeString, normalizeIraqiPhone, generateOrderNumber, validateIraqiPhone } from '../utils/phoneUtils';
 import { PRICING_CONFIG, getPublishingFee, getJobApplicationFee } from '../config/pricing';
 import { db, storage, isFirebaseConfigured, auth } from './firebaseConfig';
 import { collection, doc, getDocs, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { checkIsAdmin, getCurrentLocalUser, getAllLocalUsers, saveLocalUsers } from './authService';
+import { 
+  validateAdPublicFieldsForContactInfo,
+  scanTextForDiscriminatoryTerms,
+  generateReceiptHash,
+  computeStableAdRank,
+  sanitizeAdForPublicViewer
+} from '../utils/securityUtils';
+import { 
+  getUserWallet, 
+  getAllUserWallets,
+  getUserTransactions,
+  getAllTransactions,
+  payWithWallet,
+  adminAdjustUserBalance,
+  adminApproveTopupRequest,
+  adminRejectTopupRequest,
+  consumeContactEntitlement, 
+  hasContactEntitlement,
+  grantContactEntitlement,
+  recordWalletTransaction,
+  adminRefundOrRestoreCredit,
+  fetchRefundRecords
+} from './walletService';
+
+export {
+  getUserWallet,
+  getAllUserWallets,
+  getUserTransactions,
+  getAllTransactions,
+  payWithWallet,
+  adminAdjustUserBalance,
+  adminApproveTopupRequest,
+  adminRejectTopupRequest,
+  consumeContactEntitlement,
+  hasContactEntitlement,
+  grantContactEntitlement,
+  recordWalletTransaction,
+  adminRefundOrRestoreCredit,
+  fetchRefundRecords
+};
 
 export function isLiveFirebaseActive(): boolean {
   return Boolean(isFirebaseConfigured && db !== null);
@@ -127,7 +183,8 @@ const STORAGE_KEYS = {
   SETTINGS: 'souq_shoghol_settings_v1',
   ADMIN_SESSION: 'souq_shoghol_admin_auth_v1',
   USER_PUBLISH_HISTORY: 'souq_shoghol_user_published_v1',
-  AUDIT_LOGS: 'souq_shoghol_audit_logs_v1'
+  AUDIT_LOGS: 'souq_shoghol_audit_logs_v1',
+  NOTIFICATIONS: 'souq_shoghol_notifications_v1'
 };
 
 function getFromStorage<T>(key: string, defaultValue: T): T {
@@ -407,15 +464,26 @@ export async function fetchAds(
     return true;
   });
 
-  // If no specific text search or admin, return shuffled/mixed order
+  // Stable deterministic sorting/ranking without random client shuffle (Point 16)
   if (!isAdmin && (!filters?.searchQuery || filters.searchQuery.trim() === '')) {
-    filtered = shuffleArray(filtered);
+    filtered = filtered.sort((a, b) => {
+      const rankA = computeStableAdRank(a.id, a.createdAt);
+      const rankB = computeStableAdRank(b.id, b.createdAt);
+      return rankB - rankA;
+    });
+  }
+
+  // Privacy sanitization: Conceal phone numbers, CV URLs, and management codes for public viewers (Points 1 & 13)
+  const currentLocal = getCurrentLocalUser();
+  const currentUid = auth?.currentUser?.uid || currentLocal?.uid;
+  if (!isAdmin) {
+    filtered = filtered.map(ad => sanitizeAdForPublicViewer(ad, currentUid, false, false));
   }
 
   return filtered;
 }
 
-export async function fetchAdById(id: string, isAdmin = false): Promise<Ad | null> {
+export async function fetchAdById(id: string, isAdmin = false, currentViewerId?: string): Promise<Ad | null> {
   if (isAdmin) {
     assertAdminAccess();
   }
@@ -441,19 +509,41 @@ export async function fetchAdById(id: string, isAdmin = false): Promise<Ad | nul
         return null;
       }
     }
-    // increment view count
+    // Increment view count
     found.viewsCount = (found.viewsCount || 0) + 1;
     saveToStorage(STORAGE_KEYS.ADS, allAds);
-    return found;
+
+    // Check if viewer has unlocked entitlement
+    const viewerUid = currentViewerId || auth?.currentUser?.uid || getCurrentLocalUser()?.uid;
+    const hasEntitlement = Boolean(viewerUid && hasContactEntitlement(viewerUid, found.id));
+
+    return sanitizeAdForPublicViewer(found, viewerUid, hasEntitlement, isAdmin);
   }
   return null;
 }
 
 export async function fetchAdByManagementCode(code: string): Promise<Ad | null> {
   initLocalStorage();
-  const cleanCode = code.trim().toUpperCase();
-  const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
-  return allAds.find(a => a.managementCode.toUpperCase() === cleanCode) || null;
+  const cleanCode = (code || '').trim().toUpperCase();
+  if (!cleanCode) return null;
+  let allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, []);
+  let found = allAds.find(a => a.managementCode && a.managementCode.toUpperCase() === cleanCode);
+
+  if (!found && isLiveFirebaseActive() && db) {
+    try {
+      const snap = await Promise.race([
+        getDocs(collection(db, 'ads')),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500))
+      ]);
+      allAds = snap.docs.map(d => d.data() as Ad).filter(isRealAd);
+      saveToStorage(STORAGE_KEYS.ADS, allAds);
+      found = allAds.find(a => a.managementCode && a.managementCode.toUpperCase() === cleanCode);
+    } catch {
+      // offline fallback
+    }
+  }
+
+  return found || null;
 }
 
 export async function createAd(data: {
@@ -482,10 +572,59 @@ export async function createAd(data: {
   userId?: string;
   userEmail?: string;
   userName?: string;
+  confirmedAge18?: boolean;
+  paidViaWallet?: boolean;
 }): Promise<{ success: boolean; ad?: Ad; error?: string }> {
   initLocalStorage();
   const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
   const settings = await fetchSettings();
+
+  // 1. Require real user authentication (Point 3)
+  if (!data.userId) {
+    return { 
+      success: false, 
+      error: 'يلزم تسجيل الدخول عبر Google لنشر الإعلان وحفظ ملكيتك وحقوقك المالية بالمنصة.' 
+    };
+  }
+
+  // 2. Check user moderation status (Point 27)
+  const allUsers = getAllLocalUsers();
+  const userRecord = allUsers.find(u => u.uid === data.userId || (data.userEmail && u.email.toLowerCase() === data.userEmail.toLowerCase()));
+  if (userRecord?.status === 'blocked') {
+    return {
+      success: false,
+      error: 'تم حظر حسابك من قبل الإدارة لمخالفة سياسات المنصة. لا يمكنك نشر إعلانات جديدة.'
+    };
+  }
+
+  // 3. Spam protection: Limit active pending ads per user (Point 9)
+  const pendingCount = allAds.filter(a => a.userId === data.userId && a.status === 'pending').length;
+  if (pendingCount >= 3) {
+    return {
+      success: false,
+      error: 'لديك 3 إعلانات قيد مراجعة الإدارة حالياً. يرجى انتظار تدقيقها ونشرها قبل إضافة إعلانات أخرى منعاً للإغراق والتكرار.'
+    };
+  }
+
+  // 4. Phone numbers & contact leaks scan inside public text fields (Point 2)
+  const textValidation = validateAdPublicFieldsForContactInfo({
+    title: data.title,
+    description: data.description,
+    requirements: data.requirements,
+    skills: data.skills,
+    organizationName: data.organizationName,
+    seekerName: data.seekerName
+  });
+  if (!textValidation.isValid) {
+    return {
+      success: false,
+      error: textValidation.message
+    };
+  }
+
+  // 5. Discriminatory content scanning (Point 25)
+  const combinedPublicText = [data.title, data.description, data.requirements].filter(Boolean).join(' ');
+  const discCheck = scanTextForDiscriminatoryTerms(combinedPublicText);
 
   const managementCode = generateManagementCode();
   const normalizedPhone = normalizeIraqiPhone(data.rawPhone);
@@ -509,12 +648,24 @@ export async function createAd(data: {
     finalReceiptUrl = await optimizeAndUploadReceipt(finalReceiptUrl, orderNumber);
   }
 
+  // 6. Cryptographic receipt hash to detect duplicate receipts (Point 7)
+  let receiptHash = '';
+  let isDuplicateSuspect = false;
+  if (finalReceiptUrl) {
+    receiptHash = await generateReceiptHash(finalReceiptUrl);
+    const existingPayments = getFromStorage<PaymentRecord[]>(STORAGE_KEYS.PAYMENTS, []);
+    if (existingPayments.some(p => p.receiptHash && p.receiptHash === receiptHash)) {
+      isDuplicateSuspect = true;
+    }
+  }
+
   const actualPublishingFee = getPublishingFee(data.type, settings);
 
   const newAd: Ad = {
     id: `ad-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
     type: data.type,
     status: 'pending', // all ads start pending for manual admin review
+    vacancyStatus: data.type === 'job' ? 'open' : undefined,
     title: data.title,
     organizationName: data.organizationName,
     requirements: data.requirements,
@@ -531,17 +682,21 @@ export async function createAd(data: {
     description: data.description,
     phone: normalizedPhone,
     rawPhone: data.rawPhone,
+    phoneVerificationStatus: 'unverified',
     salary: data.salary,
     workType: data.workType,
     fee: actualPublishingFee,
     managementCode: managementCode,
-    paymentStatus: 'pending',
+    paymentStatus: data.paidViaWallet ? 'approved' : 'pending',
     paymentOrderNumber: orderNumber,
     payerName: data.payerName,
     receiptUrl: finalReceiptUrl,
+    receiptHash,
     userId: data.userId,
     userEmail: data.userEmail,
     userName: data.userName,
+    isDiscriminatoryFlagged: discCheck.isFlagged,
+    confirmedAge18: Boolean(data.confirmedAge18),
     createdAt: Date.now(),
     viewsCount: 0,
     applicantsCount: 0
@@ -554,7 +709,6 @@ export async function createAd(data: {
   // Track ad count for registered user
   if (data.userId) {
     try {
-      const allUsers = getAllLocalUsers();
       const uIndex = allUsers.findIndex(u => u.uid === data.userId || (data.userEmail && u.email.toLowerCase() === data.userEmail.toLowerCase()));
       if (uIndex >= 0) {
         allUsers[uIndex].adsCount = (allUsers[uIndex].adsCount || 0) + 1;
@@ -574,13 +728,20 @@ export async function createAd(data: {
   await submitPaymentRecord({
     userName: data.payerName || data.seekerName || data.organizationName || data.title,
     phone: data.rawPhone,
+    userId: data.userId,
+    userEmail: data.userEmail,
     operationType: 'publish_ad',
     amount: actualPublishingFee,
+    status: data.paidViaWallet ? 'approved' : 'pending',
     managementCode: managementCode,
     adId: newAd.id,
     orderNumber: orderNumber,
     receiptUrl: finalReceiptUrl,
-    notes: `رسوم نشر إعلان جديد (${data.type === 'job' ? 'لديّ وظيفة: 3,000 د.ع' : 'أبحث عن عمل: 1,500 د.ع'}): ${data.title}`
+    receiptHash,
+    isDuplicateSuspect,
+    notes: data.paidViaWallet 
+      ? `تم الدفع الفوري من رصيد المحفظة (${data.type === 'job' ? 'لديّ وظيفة' : 'أبحث عن عمل'}): ${data.title}`
+      : `رسوم نشر إعلان جديد (${data.type === 'job' ? 'لديّ وظيفة: 3,000 د.ع' : 'أبحث عن عمل: 1,500 د.ع'}): ${data.title}`
   });
 
   if (isLiveFirebaseActive() && db) {
@@ -600,8 +761,9 @@ export async function createAd(data: {
 export async function updateAdContent(
   adId: string,
   managementCode: string,
-  updates: Partial<Pick<Ad, 'title' | 'description' | 'requirements' | 'province' | 'district' | 'jobType' | 'organizationName' | 'seekerName' | 'skills' | 'qualification' | 'graduationYear' | 'experienceYears'>>
-): Promise<{ success: boolean; error?: string }> {
+  updates: Partial<Pick<Ad, 'title' | 'description' | 'requirements' | 'province' | 'district' | 'jobType' | 'organizationName' | 'seekerName' | 'skills' | 'qualification' | 'graduationYear' | 'experienceYears'>>,
+  userId?: string
+): Promise<{ success: boolean; error?: string; reReviewRequired?: boolean }> {
   initLocalStorage();
   const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
   const index = allAds.findIndex(a => a.id === adId);
@@ -611,19 +773,51 @@ export async function updateAdContent(
   }
 
   const ad = allAds[index];
-  if (ad.managementCode.toUpperCase() !== managementCode.trim().toUpperCase()) {
+  const isOwner = userId && ad.userId && ad.userId === userId;
+  if (!isOwner && ad.managementCode.toUpperCase() !== managementCode.trim().toUpperCase()) {
     return { success: false, error: 'رمز الإدارة غير صحيح لهذا الإعلان' };
   }
 
-  // Prevent changing ad type, balance, status or system internals
+  // Validate no direct phone numbers or contact links in edited content (Point 2)
+  const textValidation = validateAdPublicFieldsForContactInfo({
+    title: updates.title,
+    description: updates.description,
+    requirements: updates.requirements,
+    skills: updates.skills,
+    organizationName: updates.organizationName,
+    seekerName: updates.seekerName
+  });
+  if (!textValidation.isValid) {
+    return { success: false, error: textValidation.message };
+  }
+
+  // Editing after approval triggers mandatory re-review (Point 5)
+  const isApproved = ad.status === 'approved';
+  const previousVersions = ad.previousVersions || [];
+  if (isApproved) {
+    previousVersions.push({
+      timestamp: Date.now(),
+      title: ad.title,
+      description: ad.description,
+      requirements: ad.requirements,
+      phone: ad.phone,
+      salary: ad.salary,
+      workType: ad.workType
+    });
+  }
+
+  const newStatus = isApproved ? 'pending' : ad.status;
+
+  // Prevent changing ad type, balance, or system internals
   allAds[index] = {
     ...ad,
     ...updates,
     type: ad.type,
-    status: ad.status,
+    status: newStatus,
+    previousVersions,
     managementCode: ad.managementCode,
     createdAt: ad.createdAt,
-    publishedAt: ad.publishedAt,
+    publishedAt: isApproved ? ad.publishedAt : ad.publishedAt,
     expiresAt: ad.expiresAt
   };
 
@@ -632,14 +826,16 @@ export async function updateAdContent(
   if (isLiveFirebaseActive() && db) {
     try {
       await updateDoc(doc(db, 'ads', adId), {
-        ...updates
+        ...updates,
+        status: newStatus,
+        previousVersions: cleanForFirestore(previousVersions)
       });
     } catch {
       // Local storage active
     }
   }
 
-  return { success: true };
+  return { success: true, reReviewRequired: isApproved };
 }
 
 // ---------------- ADMIN AUDIT LOGS ----------------
@@ -987,36 +1183,52 @@ export async function adminAddBalance(
 // Atomic employer contact credit deduction (3,000 IQD for 2 credits, deducts 1 per click)
 export async function deductEmployerContactCredit(
   employerCode: string,
-  seekerAdId: string
+  seekerAdId: string,
+  userId?: string
 ): Promise<{ success: boolean; phone?: string; error?: string; remainingCredits?: number }> {
   initLocalStorage();
-  const code = employerCode.trim().toUpperCase();
-  const balances = getFromStorage<Record<string, BalanceRecord>>(STORAGE_KEYS.BALANCES, {});
-  const current = balances[code] || { managementCode: code, contactCredits: 0, applyCredits: 0, updatedAt: Date.now() };
-
-  // Check if seeker applied to employer's job, in which case it is free!
   const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
-  const employerAd = allAds.find(a => a.managementCode.toUpperCase() === code && a.type === 'job');
   const seekerAd = allAds.find(a => a.id === seekerAdId && a.type === 'seeker');
 
   if (!seekerAd) {
     return { success: false, error: 'الملف الشخصي للباحث غير موجود' };
   }
 
+  // Idempotency (Point 11): If already unlocked by this user or employerCode, return phone free without charging again
+  const effectiveUserId = userId || employerCode;
+  if (effectiveUserId && hasContactEntitlement(effectiveUserId, seekerAdId)) {
+    return { success: true, phone: seekerAd.phone };
+  }
+
+  // Check if seeker applied to employer's job, in which case it is free!
+  const code = employerCode.trim().toUpperCase();
+  const employerAd = allAds.find(a => a.managementCode.toUpperCase() === code && a.type === 'job');
   if (employerAd) {
     const applications = getFromStorage<Application[]>(STORAGE_KEYS.APPLICATIONS, []);
     const hasApplied = applications.some(app => app.adId === employerAd.id && (app.applicantPhone === seekerAd.phone || app.applicantName === seekerAd.seekerName));
     if (hasApplied) {
-      // Free contact!
-      return { success: true, phone: seekerAd.phone, remainingCredits: current.contactCredits };
+      if (effectiveUserId) await grantContactEntitlement(effectiveUserId, seekerAdId);
+      return { success: true, phone: seekerAd.phone };
     }
   }
 
-  // Deduct contact credit atomically
+  // Deduct contact credit atomically from user wallet if userId exists
+  if (userId) {
+    const res = await consumeContactEntitlement(userId, seekerAdId);
+    if (!res.success) {
+      return { success: false, error: res.error };
+    }
+    return { success: true, phone: seekerAd.phone, remainingCredits: res.remainingCredits };
+  }
+
+  // Fallback to managementCode balance
+  const balances = getFromStorage<Record<string, BalanceRecord>>(STORAGE_KEYS.BALANCES, {});
+  const current = balances[code] || { managementCode: code, contactCredits: 0, applyCredits: 0, updatedAt: Date.now() };
+
   if (current.contactCredits <= 0) {
     return {
       success: false,
-      error: 'ليس لديك رصيد تواصل. لشحن رصيدك (3000 د.ع = رصيدان للتواصل) يرجى التحويل اليدوي للإدارة.'
+      error: 'ليس لديك رصيد تواصل. باقة التواصل (3000 د.ع = رصيدان للتواصل) تتطلب التحويل اليدوي للإدارة.'
     };
   }
 
@@ -1024,6 +1236,10 @@ export async function deductEmployerContactCredit(
   current.updatedAt = Date.now();
   balances[code] = current;
   saveToStorage(STORAGE_KEYS.BALANCES, balances);
+
+  if (effectiveUserId) {
+    await grantContactEntitlement(effectiveUserId, seekerAdId);
+  }
 
   return {
     success: true,
@@ -1036,6 +1252,7 @@ export async function deductEmployerContactCredit(
 
 export async function submitJobApplication(data: {
   adId: string;
+  applicantUserId?: string;
   managementCode?: string; // seeker's management code if they have one
   applicantName: string;
   applicantPhone: string;
@@ -1045,7 +1262,8 @@ export async function submitJobApplication(data: {
   notes?: string;
   cvUrl?: string;
   cvFileName?: string;
-}): Promise<{ success: boolean; employerPhone?: string; error?: string; remainingCredits?: number }> {
+  paidViaWallet?: boolean;
+}): Promise<{ success: boolean; employerPhone?: string; error?: string; remainingCredits?: number; alreadyApplied?: boolean }> {
   initLocalStorage();
   const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
   const targetJob = allAds.find(a => a.id === data.adId && a.type === 'job');
@@ -1058,42 +1276,83 @@ export async function submitJobApplication(data: {
     return { success: false, error: 'هذا الإعلان غير نشط أو منتهي الصلاحية' };
   }
 
-  // Check seeker application credit (1,500 IQD per application)
-  // Seeker identifies balance by managementCode or phone
-  const code = (data.managementCode || data.applicantPhone).trim().toUpperCase();
-  const balances = getFromStorage<Record<string, BalanceRecord>>(STORAGE_KEYS.BALANCES, {});
-  const current = balances[code] || { managementCode: code, contactCredits: 0, applyCredits: 0, updatedAt: Date.now() };
-
-  if (current.applyCredits <= 0) {
+  // Vacancy status check (Point 28)
+  if (targetJob.vacancyStatus === 'closed' || targetJob.vacancyStatus === 'hired') {
     return {
       success: false,
-      error: 'للتقديم على هذه الوظيفة تحتاج إلى رصيد تقديم واحد (1,500 د.ع). يرجى التحويل اليدوي للإدارة للحصول على الرصيد.'
+      error: 'تم إغلاق التقديم على هذه الوظيفة نظراً لاكتمال العدد المطلوب أو إغلاق الشاغر.'
     };
   }
 
-  // Deduct 1 credit
-  current.applyCredits -= 1;
-  current.updatedAt = Date.now();
-  balances[code] = current;
-  saveToStorage(STORAGE_KEYS.BALANCES, balances);
+  const normalizedPhone = normalizeIraqiPhone(data.applicantPhone);
 
-  // Record application
+  // Idempotency check (Point 11): Prevent double charging if already applied
   const applications = getFromStorage<Application[]>(STORAGE_KEYS.APPLICATIONS, []);
+  const existingApp = applications.find(a => 
+    a.adId === targetJob.id && 
+    ((data.applicantUserId && a.applicantUserId === data.applicantUserId) || a.applicantPhone === normalizedPhone)
+  );
+  if (existingApp) {
+    return {
+      success: true,
+      alreadyApplied: true,
+      employerPhone: targetJob.phone
+    };
+  }
+
+  // If paid via wallet, skip credit deduction
+  if (!data.paidViaWallet) {
+    // Check seeker application credit (1,500 IQD per application)
+    const code = (data.managementCode || data.applicantPhone).trim().toUpperCase();
+    const balances = getFromStorage<Record<string, BalanceRecord>>(STORAGE_KEYS.BALANCES, {});
+    const current = balances[code] || { managementCode: code, contactCredits: 0, applyCredits: 0, updatedAt: Date.now() };
+
+    if (current.applyCredits <= 0) {
+      return {
+        success: false,
+        error: 'للتقديم على هذه الوظيفة تحتاج إلى رصيد تقديم واحد (1,500 د.ع). يرجى التحويل اليدوي للإدارة للحصول على الرصيد أو الدفع من المحفظة.'
+      };
+    }
+
+    // Deduct 1 credit
+    current.applyCredits -= 1;
+    current.updatedAt = Date.now();
+    balances[code] = current;
+    saveToStorage(STORAGE_KEYS.BALANCES, balances);
+  }
+
+  // Record application with structured snapshot (supports application without CV - Point 14)
+  const profileSnapshot: ApplicantProfileSnapshot = {
+    name: data.applicantName,
+    phone: normalizedPhone,
+    qualification: data.qualification,
+    experience: data.experience,
+    skills: data.skills,
+    description: data.notes,
+    hasCv: Boolean(data.cvUrl),
+    cvFileName: data.cvFileName || (data.cvUrl ? 'سيرة ذاتية مرفقة' : undefined)
+  };
+
   const newApp: Application = {
     id: `app-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
     adId: targetJob.id,
     jobTitle: targetJob.title,
+    jobOwnerId: targetJob.userId,
     employerPhone: targetJob.phone,
     employerCode: targetJob.managementCode,
+    applicantUserId: data.applicantUserId,
     applicantName: data.applicantName,
-    applicantPhone: normalizeIraqiPhone(data.applicantPhone),
+    applicantPhone: normalizedPhone,
     qualification: data.qualification,
     experience: data.experience,
     skills: data.skills,
     notes: data.notes,
     cvUrl: data.cvUrl,
     cvFileName: data.cvFileName,
-    createdAt: Date.now()
+    profileSnapshot,
+    status: 'submitted',
+    createdAt: Date.now(),
+    appliedAt: Date.now()
   };
 
   applications.unshift(newApp);
@@ -1105,7 +1364,7 @@ export async function submitJobApplication(data: {
 
   if (isLiveFirebaseActive() && db) {
     try {
-      await setDoc(doc(db, 'applications', newApp.id), newApp);
+      await setDoc(doc(db, 'applications', newApp.id), cleanForFirestore(newApp));
       await updateDoc(doc(db, 'ads', targetJob.id), { applicantsCount: targetJob.applicantsCount });
     } catch {
       // Local storage active
@@ -1166,12 +1425,19 @@ export async function fetchAllApplications(): Promise<Application[]> {
 export async function submitPaymentRecord(data: {
   userName: string;
   phone: string;
-  operationType: 'publish_ad' | 'additional_publish' | 'contact_credit' | 'apply_credit';
+  userId?: string;
+  userEmail?: string;
+  operationType: 'publish_ad' | 'additional_publish' | 'contact_credit' | 'apply_credit' | 'wallet_topup';
   amount: number;
+  paymentMethod?: PaymentMethodType;
+  senderPhone?: string;
+  status?: 'pending' | 'approved' | 'rejected';
   managementCode?: string;
   adId?: string;
   orderNumber?: string;
   receiptUrl?: string;
+  receiptHash?: string;
+  isDuplicateSuspect?: boolean;
   notes?: string;
 }): Promise<{ success: boolean; record: PaymentRecord }> {
   initLocalStorage();
@@ -1187,14 +1453,20 @@ export async function submitPaymentRecord(data: {
   const newRecord: PaymentRecord = {
     id: `pay-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
     orderNumber: orderNum,
+    userId: data.userId,
+    userEmail: data.userEmail,
     userName: data.userName,
     phone: normalizeIraqiPhone(data.phone),
     operationType: data.operationType,
     amount: data.amount,
-    status: 'pending',
+    paymentMethod: data.paymentMethod || 'qi_card',
+    senderPhone: data.senderPhone ? normalizeIraqiPhone(data.senderPhone) : undefined,
+    status: data.status || 'pending',
     managementCode: data.managementCode?.trim().toUpperCase(),
     adId: data.adId,
     receiptUrl: finalReceiptUrl,
+    receiptHash: data.receiptHash,
+    isDuplicateSuspect: data.isDuplicateSuspect,
     notes: data.notes,
     createdAt: Date.now()
   };
@@ -1293,6 +1565,16 @@ export async function adminUpdatePaymentStatus(
     }
   }
 
+  // If approved and operation is wallet_topup, atomically credit user wallet
+  if (status === 'approved' && payment.operationType === 'wallet_topup') {
+    await adminApproveTopupRequest(paymentId, adminEmail || 'admin');
+  }
+
+  // If rejected and operation is wallet_topup, update rejection status and reason
+  if (status === 'rejected' && payment.operationType === 'wallet_topup') {
+    await adminRejectTopupRequest(paymentId, notes || 'تم رفض العملية من قبل الإدارة', adminEmail || 'admin');
+  }
+
   // If approved and has managementCode, automatically credit
   if (status === 'approved' && payment.managementCode) {
     if (payment.operationType === 'contact_credit') {
@@ -1385,21 +1667,38 @@ export async function submitReport(data: {
   adTitle: string;
   reason: 'fake' | 'misleading' | 'inappropriate' | 'unreal_job' | 'duplicate' | 'other';
   details?: string;
-}): Promise<{ success: boolean }> {
+  reporterUserId?: string;
+  reporterIpOrFingerprint?: string;
+}): Promise<{ success: boolean; error?: string }> {
   initLocalStorage();
   const reports = getFromStorage<Report[]>(STORAGE_KEYS.REPORTS, []);
+
+  // Limit reports: max 2 reports per ad from the same user or fingerprint (Point 8)
+  const existingCount = reports.filter(r => 
+    r.adId === data.adId && 
+    ((data.reporterUserId && r.reporterUserId === data.reporterUserId) || 
+     (data.reporterIpOrFingerprint && r.reporterIpOrFingerprint === data.reporterIpOrFingerprint))
+  ).length;
+
+  if (existingCount >= 2) {
+    return { success: false, error: 'لقد قمت بإرسال إبلاغ عن هذا الإعلان مسبقاً، ويقوم فريق الإدارة بمراجعته.' };
+  }
+
   const newReport: Report = {
     id: `rep-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
     adId: data.adId,
     adTitle: data.adTitle,
     reason: data.reason,
     details: data.details,
+    reporterUserId: data.reporterUserId,
+    reporterIpOrFingerprint: data.reporterIpOrFingerprint,
     createdAt: Date.now(),
     status: 'pending'
   };
   reports.unshift(newReport);
   saveToStorage(STORAGE_KEYS.REPORTS, reports);
 
+  // Note: reporting NEVER hides or deletes the ad automatically! (Point 8)
   if (isLiveFirebaseActive() && db) {
     try {
       await setDoc(doc(db, 'reports', newReport.id), newReport);
@@ -1570,4 +1869,525 @@ export async function fetchUsers(): Promise<AppUser[]> {
   }));
 
   return users.sort((a, b) => b.lastLoginAt - a.lastLoginAt);
+}
+
+// ---------------- JOB VACANCY STATUS (POINT 28) ----------------
+
+export async function updateAdVacancyStatus(
+  adId: string,
+  managementCode: string,
+  vacancyStatus: JobVacancyStatus,
+  adminEmail?: string
+): Promise<{ success: boolean; error?: string }> {
+  initLocalStorage();
+  const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, []);
+  const ad = allAds.find(a => a.id === adId);
+  if (!ad) return { success: false, error: 'الإعلان غير موجود' };
+
+  if (ad.managementCode.toUpperCase() !== managementCode.trim().toUpperCase() && !adminEmail) {
+    return { success: false, error: 'رمز الإدارة غير صالح' };
+  }
+
+  ad.vacancyStatus = vacancyStatus;
+  saveToStorage(STORAGE_KEYS.ADS, allAds);
+
+  if (isLiveFirebaseActive() && db) {
+    updateDoc(doc(db, 'ads', adId), { vacancyStatus }).catch(() => {});
+  }
+
+  if (adminEmail) {
+    await logAdminAction(`تغيير حالة الشاغر (${vacancyStatus})`, adId, ad.title, `الحالة الجديدة: ${vacancyStatus}`, adminEmail);
+  }
+
+  return { success: true };
+}
+
+// ---------------- APPLICATION STATUS (POINT 28) ----------------
+
+export async function adminUpdateApplicationStatus(
+  appId: string,
+  status: ApplicationStatus,
+  notes?: string,
+  adminEmail?: string
+): Promise<{ success: boolean }> {
+  assertAdminAccess();
+  initLocalStorage();
+  const apps = getFromStorage<Application[]>(STORAGE_KEYS.APPLICATIONS, []);
+  const app = apps.find(a => a.id === appId);
+  if (!app) return { success: false };
+
+  app.status = status;
+  app.statusUpdatedAt = Date.now();
+  if (notes) app.statusNotes = notes;
+  saveToStorage(STORAGE_KEYS.APPLICATIONS, apps);
+
+  if (isLiveFirebaseActive() && db) {
+    updateDoc(doc(db, 'applications', appId), {
+      status,
+      statusUpdatedAt: app.statusUpdatedAt,
+      statusNotes: notes || null
+    }).catch(() => {});
+  }
+
+  await logAdminAction(`تحديث حالة طلب توظيف (${status})`, appId, app.jobTitle, notes, adminEmail);
+  return { success: true };
+}
+
+// ---------------- USER MODERATION STATUS (POINT 27) ----------------
+
+export async function adminUpdateUserStatus(
+  userId: string,
+  status: UserModerationStatus,
+  adminEmail?: string
+): Promise<{ success: boolean }> {
+  assertAdminAccess();
+  const users = getAllLocalUsers();
+  const u = users.find(user => user.uid === userId);
+  if (u) {
+    u.status = status;
+    saveLocalUsers(users);
+  }
+
+  if (isLiveFirebaseActive() && db) {
+    updateDoc(doc(db, 'users', userId), { status }).catch(() => {});
+  }
+
+  await logAdminAction(`تحديث حالة المستخدم (${status})`, userId, u?.displayName, `الحالة الجديدة: ${status}`, adminEmail);
+  return { success: true };
+}
+
+// ---------------- DATA EXPORT (POINT 27) ----------------
+
+export async function exportPlatformData(
+  type: 'ads' | 'payments' | 'applications' | 'reports',
+  format: 'json' | 'csv' = 'json'
+): Promise<string> {
+  assertAdminAccess();
+  initLocalStorage();
+  let data: any[] = [];
+  if (type === 'ads') {
+    data = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, []);
+  } else if (type === 'payments') {
+    data = getFromStorage<PaymentRecord[]>(STORAGE_KEYS.PAYMENTS, []);
+  } else if (type === 'applications') {
+    data = getFromStorage<Application[]>(STORAGE_KEYS.APPLICATIONS, []);
+  } else {
+    data = getFromStorage<Report[]>(STORAGE_KEYS.REPORTS, []);
+  }
+
+  if (format === 'json') {
+    return JSON.stringify(data, null, 2);
+  }
+
+  // CSV formatting
+  if (data.length === 0) return '';
+  const headers = Object.keys(data[0]);
+  const rows = data.map(obj => 
+    headers.map(h => {
+      const val = obj[h];
+      if (val === null || val === undefined) return '""';
+      const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
+      return `"${str.replace(/"/g, '""')}"`;
+    }).join(',')
+  );
+  return [headers.join(','), ...rows].join('\n');
+}
+
+// ---------------- ACCOUNT & DATA DELETION (POINT 24) ----------------
+
+export async function deleteUserAccount(userId: string): Promise<{ success: boolean }> {
+  initLocalStorage();
+  // 1. Deactivate active ads
+  const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, []);
+  allAds.forEach(a => {
+    if (a.userId === userId) {
+      a.status = 'rejected';
+      a.rejectReason = 'تم إلغاء التنشيط بناء على طلب صاحب الحساب لحذف حسابه الشخصي.';
+      a.phone = '';
+      a.rawPhone = '';
+      a.cvUrl = undefined;
+    }
+  });
+  saveToStorage(STORAGE_KEYS.ADS, allAds);
+
+  // 2. Anonymize user record
+  const users = getAllLocalUsers();
+  const uIdx = users.findIndex(u => u.uid === userId);
+  if (uIdx >= 0) {
+    users[uIdx].displayName = 'مستخدم محذوف';
+    users[uIdx].email = `deleted_${userId}@anonymized.local`;
+    users[uIdx].photoURL = undefined;
+    users[uIdx].status = 'restricted';
+    saveLocalUsers(users);
+  }
+
+  // Preserve financial payment records for accounting and audit compliance as required
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await updateDoc(doc(db, 'users', userId), {
+        displayName: 'مستخدم محذوف',
+        email: `deleted_${userId}@anonymized.local`,
+        photoURL: null,
+        status: 'restricted'
+      });
+    } catch {}
+  }
+
+  return { success: true };
+}
+
+// ---------------- USER DASHBOARD & ACCOUNT SYSTEM HELPERS ----------------
+
+export async function fetchUserAds(userId: string): Promise<Ad[]> {
+  initLocalStorage();
+  const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
+  let userAds = allAds.filter(a => a.userId === userId);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      const snap = await getDocs(collection(db, 'ads'));
+      const fbAds: Ad[] = [];
+      snap.forEach(d => {
+        const data = d.data() as Ad;
+        if (data.userId === userId) {
+          fbAds.push({ ...data, id: d.id });
+        }
+      });
+      if (fbAds.length > 0) {
+        userAds = fbAds;
+      }
+    } catch (err) {
+      console.warn('Failed to fetch user ads from Firestore:', err);
+    }
+  }
+
+  return userAds.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function updateUserAd(
+  adId: string, 
+  userId: string, 
+  updates: {
+    title?: string;
+    description?: string;
+    province?: string;
+    district?: string;
+    jobType?: string;
+    salary?: string;
+    workType?: string;
+    requirements?: string;
+    skills?: string[];
+    qualification?: string;
+    experienceYears?: string;
+    rawPhone?: string;
+  }
+): Promise<{ success: boolean; ad?: Ad; error?: string }> {
+  initLocalStorage();
+  const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
+  const index = allAds.findIndex(a => a.id === adId);
+  if (index === -1) return { success: false, error: 'الإعلان غير موجود.' };
+
+  const target = allAds[index];
+  if (target.userId !== userId) {
+    return { success: false, error: 'غير مصرح لك بتعديل هذا الإعلان.' };
+  }
+
+  // Scan public fields to prevent contact info leakage
+  const contactLeak = validateAdPublicFieldsForContactInfo({
+    title: updates.title,
+    description: updates.description,
+    requirements: updates.requirements,
+    skills: updates.skills
+  });
+  if (!contactLeak.isValid) {
+    return { success: false, error: contactLeak.message || 'يمنع وضع أرقام الهواتف أو روابط التواصل في النصوص العامة.' };
+  }
+
+  let normalizedPhone = target.phone;
+  let rawPhone = target.rawPhone;
+  if (updates.rawPhone) {
+    if (!validateIraqiPhone(updates.rawPhone)) {
+      return { success: false, error: 'يرجى إدخال رقم هاتف عراقي صحيح (07XXXXXXXXX).' };
+    }
+    rawPhone = updates.rawPhone;
+    normalizedPhone = normalizeIraqiPhone(updates.rawPhone);
+  }
+
+  // Check if meaningful content changed
+  const hasContentChanged = Boolean(
+    (updates.title && updates.title !== target.title) ||
+    (updates.description && updates.description !== target.description) ||
+    (updates.requirements && updates.requirements !== target.requirements) ||
+    (updates.rawPhone && updates.rawPhone !== target.rawPhone)
+  );
+
+  // Critical Security Rule: An approved ad that has meaningful content changes must revert to pending review
+  const newStatus: AdStatus = (target.status === 'approved' && hasContentChanged) ? 'pending' : target.status;
+
+  const updatedAd: Ad = {
+    ...target,
+    title: updates.title?.trim() || target.title,
+    description: updates.description?.trim() || target.description,
+    province: updates.province || target.province,
+    district: updates.district || target.district,
+    jobType: updates.jobType || target.jobType,
+    salary: updates.salary !== undefined ? updates.salary : target.salary,
+    workType: updates.workType || target.workType,
+    requirements: updates.requirements !== undefined ? updates.requirements : target.requirements,
+    skills: updates.skills || target.skills,
+    qualification: updates.qualification || target.qualification,
+    experienceYears: updates.experienceYears || target.experienceYears,
+    rawPhone,
+    phone: normalizedPhone,
+    status: newStatus
+  };
+
+  allAds[index] = updatedAd;
+  saveToStorage(STORAGE_KEYS.ADS, allAds);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await updateDoc(doc(db, 'ads', adId), cleanForFirestore(updatedAd));
+    } catch (err) {
+      console.warn('Failed to update ad in Firestore:', err);
+    }
+  }
+
+  return { success: true, ad: updatedAd };
+}
+
+export async function closeUserAd(adId: string, userId: string): Promise<boolean> {
+  initLocalStorage();
+  const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
+  const index = allAds.findIndex(a => a.id === adId);
+  if (index === -1) return false;
+  if (allAds[index].userId !== userId) return false;
+
+  allAds[index].vacancyStatus = 'closed';
+  saveToStorage(STORAGE_KEYS.ADS, allAds);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await updateDoc(doc(db, 'ads', adId), { vacancyStatus: 'closed' });
+    } catch {}
+  }
+  return true;
+}
+
+export async function deleteUserAd(adId: string, userId: string): Promise<boolean> {
+  initLocalStorage();
+  const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
+  const index = allAds.findIndex(a => a.id === adId);
+  if (index === -1) return false;
+  if (allAds[index].userId !== userId) return false;
+
+  allAds.splice(index, 1);
+  saveToStorage(STORAGE_KEYS.ADS, allAds);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await deleteDoc(doc(db, 'ads', adId));
+    } catch {}
+  }
+  return true;
+}
+
+export async function fetchUserApplications(userId: string): Promise<Application[]> {
+  initLocalStorage();
+  const allApps = getFromStorage<Application[]>(STORAGE_KEYS.APPLICATIONS, []);
+  let userApps = allApps.filter(a => a.applicantUserId === userId);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      const snap = await getDocs(collection(db, 'applications'));
+      const fbApps: Application[] = [];
+      snap.forEach(d => {
+        const data = d.data() as Application;
+        if (data.applicantUserId === userId) {
+          fbApps.push({ ...data, id: d.id });
+        }
+      });
+      if (fbApps.length > 0) {
+        userApps = fbApps;
+      }
+    } catch (err) {
+      console.warn('Failed to fetch user applications from Firestore:', err);
+    }
+  }
+
+  return userApps.sort((a, b) => (b.appliedAt || b.createdAt) - (a.appliedAt || a.createdAt));
+}
+
+export async function fetchEmployerApplicants(userId: string): Promise<Application[]> {
+  initLocalStorage();
+  const allAds = getFromStorage<Ad[]>(STORAGE_KEYS.ADS, INITIAL_ADS);
+  const myJobIds = new Set(allAds.filter(a => a.userId === userId && a.type === 'job').map(a => a.id));
+
+  const allApps = getFromStorage<Application[]>(STORAGE_KEYS.APPLICATIONS, []);
+  let relevant = allApps.filter(app => myJobIds.has(app.adId) || app.jobOwnerId === userId);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      const snap = await getDocs(collection(db, 'applications'));
+      const fbApps: Application[] = [];
+      snap.forEach(d => {
+        const data = d.data() as Application;
+        if (myJobIds.has(data.adId) || data.jobOwnerId === userId) {
+          fbApps.push({ ...data, id: d.id });
+        }
+      });
+      if (fbApps.length > 0) {
+        relevant = fbApps;
+      }
+    } catch (err) {
+      console.warn('Failed to fetch employer applicants from Firestore:', err);
+    }
+  }
+
+  return relevant.sort((a, b) => (b.appliedAt || b.createdAt) - (a.appliedAt || a.createdAt));
+}
+
+export async function fetchUserPayments(userId: string): Promise<PaymentRecord[]> {
+  initLocalStorage();
+  const allPayments = getFromStorage<PaymentRecord[]>(STORAGE_KEYS.PAYMENTS, []);
+  let userPayments = allPayments.filter(p => p.userId === userId);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      const snap = await getDocs(collection(db, 'paymentRecords'));
+      const fbPays: PaymentRecord[] = [];
+      snap.forEach(d => {
+        const data = d.data() as PaymentRecord;
+        if (data.userId === userId) {
+          fbPays.push({ ...data, id: d.id });
+        }
+      });
+      if (fbPays.length > 0) {
+        userPayments = fbPays;
+      }
+    } catch (err) {
+      console.warn('Failed to fetch user payments from Firestore:', err);
+    }
+  }
+
+  return userPayments.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function fetchUserNotifications(userId: string): Promise<AppNotification[]> {
+  initLocalStorage();
+  const all = getFromStorage<AppNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
+  let userNotifs = all.filter(n => n.userId === userId);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      const snap = await getDocs(collection(db, 'notifications'));
+      const fbNotifs: AppNotification[] = [];
+      snap.forEach(d => {
+        const data = d.data() as AppNotification;
+        if (data.userId === userId) {
+          fbNotifs.push({ ...data, id: d.id });
+        }
+      });
+      if (fbNotifs.length > 0) {
+        userNotifs = fbNotifs;
+      }
+    } catch (err) {
+      console.warn('Failed to fetch notifications from Firestore:', err);
+    }
+  }
+
+  return userNotifs.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function createNotification(notif: Omit<AppNotification, 'id' | 'createdAt' | 'read'>): Promise<void> {
+  initLocalStorage();
+  const all = getFromStorage<AppNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
+  const newNotif: AppNotification = {
+    ...notif,
+    id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    read: false,
+    createdAt: Date.now()
+  };
+  all.unshift(newNotif);
+  saveToStorage(STORAGE_KEYS.NOTIFICATIONS, all);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await setDoc(doc(db, 'notifications', newNotif.id), cleanForFirestore(newNotif));
+    } catch {}
+  }
+}
+
+export async function markNotificationRead(notificationId: string): Promise<void> {
+  initLocalStorage();
+  const all = getFromStorage<AppNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
+  const target = all.find(n => n.id === notificationId);
+  if (target) {
+    target.read = true;
+    saveToStorage(STORAGE_KEYS.NOTIFICATIONS, all);
+  }
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await updateDoc(doc(db, 'notifications', notificationId), { read: true });
+    } catch {}
+  }
+}
+
+export async function adminToggleUserStatus(userId: string, newStatus: 'active' | 'suspended'): Promise<boolean> {
+  assertAdminAccess();
+  const users = getAllLocalUsers();
+  const target = users.find(u => u.uid === userId);
+  if (target) {
+    target.accountStatus = newStatus;
+    target.status = newStatus === 'suspended' ? 'restricted' : 'active';
+    saveLocalUsers(users);
+  }
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await updateDoc(doc(db, 'users', userId), {
+        accountStatus: newStatus,
+        status: newStatus === 'suspended' ? 'restricted' : 'active'
+      });
+    } catch {}
+  }
+  return true;
+}
+
+// ---------------- SAVED / FAVORITE ADS ----------------
+
+export function getSavedAdIds(userId?: string): string[] {
+  initLocalStorage();
+  const key = userId ? `souq_saved_ads_${userId}` : 'souq_saved_ads_guest';
+  return getFromStorage<string[]>(key, []);
+}
+
+export function toggleSavedAd(adId: string, userId?: string): boolean {
+  initLocalStorage();
+  const key = userId ? `souq_saved_ads_${userId}` : 'souq_saved_ads_guest';
+  const saved = getFromStorage<string[]>(key, []);
+  const index = saved.indexOf(adId);
+  let isSavedNow = false;
+  if (index >= 0) {
+    saved.splice(index, 1);
+    isSavedNow = false;
+  } else {
+    saved.unshift(adId);
+    isSavedNow = true;
+  }
+  saveToStorage(key, saved);
+  return isSavedNow;
+}
+
+export function isAdSaved(adId: string, userId?: string): boolean {
+  const saved = getSavedAdIds(userId);
+  return saved.includes(adId);
+}
+
+export async function fetchSavedAds(userId?: string): Promise<Ad[]> {
+  const savedIds = getSavedAdIds(userId);
+  if (savedIds.length === 0) return [];
+  const allAds = await fetchAds();
+  return allAds.filter(a => savedIds.includes(a.id));
 }

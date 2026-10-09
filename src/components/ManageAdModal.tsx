@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Ad, Application, BalanceRecord } from '../types';
 import { 
   fetchAdByManagementCode, 
@@ -57,24 +57,16 @@ export const ManageAdModal: React.FC<ManageAdModalProps> = ({
   const [savingEdit, setSavingEdit] = useState(false);
   const [editSuccessMsg, setEditSuccessMsg] = useState('');
 
-  useEffect(() => {
-    if (initialCode) {
-      setCode(initialCode);
-      handleSearchCode(initialCode);
-    }
-  }, [initialCode, isOpen]);
-
-  if (!isOpen) return null;
-
-  const handleSearchCode = async (targetCode = code) => {
-    if (!targetCode.trim()) {
+  const handleSearchCode = useCallback(async (targetCode?: string) => {
+    const searchTarget = (targetCode !== undefined ? targetCode : code).trim();
+    if (!searchTarget) {
       setError('يرجى كتابة رمز الإدارة الخاص بإعلانك');
       return;
     }
     setError('');
     setLoading(true);
     try {
-      const foundAd = await fetchAdByManagementCode(targetCode);
+      const foundAd = await fetchAdByManagementCode(searchTarget);
       if (!foundAd) {
         setError('لم نجد إعلاناً مرتبطاً بهذا الرمز. يرجى التأكد من كتابة الرمز بشكل صحيح.');
         setAd(null);
@@ -98,12 +90,19 @@ export const ManageAdModal: React.FC<ManageAdModalProps> = ({
         setEditDistrict(foundAd.district);
         setEditJobType(foundAd.jobType);
       }
-    } catch (err: any) {
+    } catch {
       setError('حدث خطأ أثناء جلب بيانات الإعلان');
     } finally {
       setLoading(false);
     }
-  };
+  }, [code]);
+
+  useEffect(() => {
+    if (isOpen && initialCode) {
+      setCode(initialCode);
+      handleSearchCode(initialCode);
+    }
+  }, [initialCode, isOpen, handleSearchCode]);
 
   const handleCopyCode = () => {
     if (!ad) return;
@@ -147,6 +146,8 @@ export const ManageAdModal: React.FC<ManageAdModalProps> = ({
   const availableDistricts = editProvince
     ? IRAQ_GOVERNORATES.find(g => g.name === editProvince)?.districts || []
     : [];
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 overflow-y-auto">

@@ -10,7 +10,7 @@ interface SeekerCardProps {
 
 export const SeekerCard: React.FC<SeekerCardProps> = ({ ad, onSelect, onReport }) => {
   return (
-    <div className="bg-white rounded-xl border border-slate-200 hover:border-emerald-300 p-5 shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group">
+    <div className="bg-white rounded-[18px] sm:rounded-xl border border-slate-200/90 hover:border-emerald-300 p-4 sm:p-5 shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group">
       
       <div>
         {/* Top Header: Badge & CV indicator */}
@@ -100,7 +100,7 @@ export const SeekerCard: React.FC<SeekerCardProps> = ({ ad, onSelect, onReport }
 
         <button
           onClick={() => onSelect(ad)}
-          className="flex items-center gap-1.5 bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white font-bold text-xs sm:text-sm px-3.5 py-1.5 rounded-lg transition-all"
+          className="flex items-center gap-1.5 bg-emerald-50 hover:bg-[#137A50] text-[#137A50] hover:text-white font-bold text-xs sm:text-sm px-3.5 py-2 rounded-xl transition-all cursor-pointer"
         >
           <span>عرض السيرة الذاتية</span>
           <ArrowLeft className="w-3.5 h-3.5" />

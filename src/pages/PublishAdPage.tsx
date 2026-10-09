@@ -1,6 +1,8 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { PlatformSettings, Ad, AppUser } from '../types';
+import { PlatformSettings, Ad, AppUser, UserWallet } from '../types';
 import { createAd } from '../services/storageService';
+import { getUserWallet, payWithWallet } from '../services/walletService';
+import { ManualPaymentModal } from '../components/ManualPaymentModal';
 import { signInWithGoogle, confirmGoogleAccount, getCurrentLocalUser, onAuthStateListener } from '../services/authService';
 import { PRICING_CONFIG, PRICING_COPY, getPublishingFee, formatIraqiDinar } from '../config/pricing';
 import { 
@@ -101,6 +103,13 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
   // User Google Auth State
   const [currentUser, setCurrentUser] = useState<AppUser | null>(() => getCurrentLocalUser());
   const [signingIn, setSigningIn] = useState(false);
+  const [directEmailInput, setDirectEmailInput] = useState('');
+  const [showDirectAuth, setShowDirectAuth] = useState(false);
+
+  // Wallet & Payment Choice
+  const [userWallet, setUserWallet] = useState<UserWallet | null>(null);
+  const [paymentChoice, setPaymentChoice] = useState<'wallet' | 'manual'>('manual');
+  const [topupModalOpen, setTopupModalOpen] = useState(false);
 
   useEffect(() => {
     setOrderNumber(generateOrderNumber('REQ'));
@@ -110,6 +119,23 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
     return () => unsubscribe();
   }, []);
 
+  // Fetch wallet whenever currentUser or publishingFee changes
+  useEffect(() => {
+    if (currentUser?.uid) {
+      getUserWallet(currentUser.uid, currentUser.email).then((w) => {
+        setUserWallet(w);
+        if (w && w.balance >= publishingFee) {
+          setPaymentChoice('wallet');
+        } else {
+          setPaymentChoice('manual');
+        }
+      });
+    } else {
+      setUserWallet(null);
+      setPaymentChoice('manual');
+    }
+  }, [currentUser, publishingFee]);
+
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
     setErrorMessage('');
@@ -117,11 +143,38 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
       const res = await signInWithGoogle();
       if (res.error) {
         setErrorMessage(res.error);
+        if (res.errorCode === 'auth/unauthorized-domain' || res.errorCode === 'auth/popup-blocked') {
+          setShowDirectAuth(true);
+        }
       } else if (res.user) {
         setCurrentUser(res.user);
       }
     } catch {
       setErrorMessage('حدث خطأ غير متوقع أثناء تسجيل الدخول بحساب Google.');
+      setShowDirectAuth(true);
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleDirectSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directEmailInput || !directEmailInput.includes('@')) {
+      setErrorMessage('يرجى إدخال بريد إلكتروني صالح.');
+      return;
+    }
+    setSigningIn(true);
+    setErrorMessage('');
+    try {
+      const res = await confirmGoogleAccount(directEmailInput.trim());
+      if (res.user) {
+        setCurrentUser(res.user);
+        setErrorMessage('');
+      } else if (res.error) {
+        setErrorMessage(res.error);
+      }
+    } catch {
+      setErrorMessage('تعذر تأكيد الحساب، يرجى المحاولة ثانية.');
     } finally {
       setSigningIn(false);
     }
@@ -232,13 +285,21 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
     }
 
     if (step === 3) {
-      if (!payerName.trim()) {
-        setErrorMessage('يرجى إدخال اسم المحوّل الذي قام بتحويل المبلغ.');
-        return false;
-      }
-      if (!receiptFile) {
-        setErrorMessage('يرجى رفع صورة وصل التحويل (Screenshot) للتحقق من قِبل الإدارة.');
-        return false;
+      if (paymentChoice === 'wallet') {
+        const bal = userWallet?.balance || 0;
+        if (bal < publishingFee) {
+          setErrorMessage(`رصيد المحفظة غير كافٍ (${bal.toLocaleString('ar-IQ')} د.ع). المطلوب ${publishingFee.toLocaleString('ar-IQ')} د.ع. يرجى شحن الرصيد أو اختيار التحويل اليدوي.`);
+          return false;
+        }
+      } else {
+        if (!payerName.trim()) {
+          setErrorMessage('يرجى إدخال اسم المحوّل الذي قام بتحويل المبلغ.');
+          return false;
+        }
+        if (!receiptFile) {
+          setErrorMessage('يرجى رفع صورة وصل التحويل (Screenshot) للتحقق من قِبل الإدارة.');
+          return false;
+        }
       }
     }
 
@@ -272,6 +333,28 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
     setErrorMessage('');
 
     try {
+      const isWalletPay = paymentChoice === 'wallet';
+      const adName = adType === 'job' ? jobTitle.trim() : seekerProfession.trim();
+
+      // If paying via wallet, perform atomic deduction first
+      if (isWalletPay) {
+        const payRes = await payWithWallet({
+          userId: currentUser.uid,
+          userEmail: currentUser.email,
+          amount: publishingFee,
+          type: 'ad_publish',
+          referenceId: orderNumber,
+          description: `رسوم نشر إعلان: ${adName}`
+        });
+
+        if (!payRes.success) {
+          setErrorMessage(payRes.error || 'تعذر خصم المبلغ من المحفظة.');
+          setSubmitting(false);
+          isSubmittingRef.current = false;
+          return;
+        }
+      }
+
       const skillsArray = skillsString
         .split(/[,،\n]/)
         .map(s => s.trim())
@@ -279,7 +362,7 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
 
       const res = await createAd({
         type: adType,
-        title: adType === 'job' ? jobTitle.trim() : seekerProfession.trim(),
+        title: adName,
         organizationName: adType === 'job' ? organizationName.trim() : undefined,
         requirements: adType === 'job' ? jobRequirements.trim() : undefined,
         salary: salary.trim() || undefined,
@@ -296,9 +379,10 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
         jobType,
         description: adType === 'job' ? jobDescription.trim() : seekerBio.trim(),
         rawPhone: rawPhone.trim(),
-        receiptUrl: receiptFile?.dataUrl,
+        receiptUrl: isWalletPay ? undefined : receiptFile?.dataUrl,
         paymentOrderNumber: orderNumber,
-        payerName: payerName.trim(),
+        payerName: isWalletPay ? (currentUser.displayName || currentUser.email) : payerName.trim(),
+        paidViaWallet: isWalletPay,
         userId: currentUser.uid,
         userEmail: currentUser.email,
         userName: currentUser.displayName || currentUser.email
@@ -871,7 +955,7 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
                 <span className="text-sm text-slate-900">
                   رسوم نشر الإعلان ({adType === 'job' ? 'لديّ وظيفة' : 'أبحث عن عمل'}):
                 </span>
-                <span className="text-emerald-700 text-base font-black">
+                <span className="text-emerald-700 text-base font-black font-mono">
                   {formatIraqiDinar(publishingFee)}
                 </span>
               </div>
@@ -882,100 +966,213 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
               </p>
             </div>
 
-            {/* Account and Copy */}
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
-              <div className="flex items-center justify-between font-bold text-slate-800">
-                <span>طريقة وحساب التحويل:</span>
-                <span className="text-[11px] text-emerald-700">ماستركارد (Mastercard)</span>
-              </div>
-
-              <div className="flex items-center justify-between bg-white border border-slate-300 rounded-lg p-2.5">
-                <div>
-                  <div className="text-[10px] text-slate-500 font-medium">رقم بطاقة / حساب ماستركارد المعتمد:</div>
-                  <div className="font-mono font-bold text-base text-slate-900 dir-ltr tracking-wider">
-                    8785305940
-                  </div>
-                </div>
+            {/* Payment Method Selector */}
+            {currentUser && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                {/* Option 1: Wallet Balance */}
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText('8785305940');
-                    setCopiedAccount(true);
-                    setTimeout(() => setCopiedAccount(false), 2000);
-                  }}
-                  className="flex items-center gap-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded font-medium transition-colors"
+                  onClick={() => setPaymentChoice('wallet')}
+                  className={`p-4 rounded-xl border text-right transition-all cursor-pointer relative ${
+                    paymentChoice === 'wallet'
+                      ? 'border-[#137A50] bg-emerald-50/60 ring-2 ring-emerald-500/20'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
                 >
-                  {copiedAccount ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedAccount ? 'تم النسخ' : 'نسخ الرقم'}</span>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                      <CreditCard className="w-4 h-4 text-[#137A50]" />
+                      <span>الدفع من رصيد المحفظة</span>
+                    </span>
+                    {paymentChoice === 'wallet' && (
+                      <span className="w-5 h-5 rounded-full bg-[#137A50] text-white flex items-center justify-center">
+                        <Check className="w-3 h-3 stroke-[3]" />
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] text-slate-500">الرصيد المتاح في محفظتك:</div>
+                    <div className="text-lg font-black font-mono text-[#137A50]">
+                      {(userWallet?.balance || 0).toLocaleString('ar-IQ')} د.ع
+                    </div>
+                  </div>
+
+                  {(userWallet?.balance || 0) >= publishingFee ? (
+                    <div className="mt-2 text-[10px] text-emerald-700 font-bold bg-emerald-100/70 px-2 py-1 rounded-md inline-block">
+                      ✓ رصيدك كافٍ (خصم فوري واعتماد مباشر)
+                    </div>
+                  ) : (
+                    <div className="mt-2 text-[10px] text-rose-600 font-bold bg-rose-50 px-2 py-1 rounded-md inline-block">
+                      ⚠ الرصيد غير كافٍ (يلزم شحن الرصيد)
+                    </div>
+                  )}
+                </button>
+
+                {/* Option 2: Manual Mastercard / Transfer */}
+                <button
+                  type="button"
+                  onClick={() => setPaymentChoice('manual')}
+                  className={`p-4 rounded-xl border text-right transition-all cursor-pointer relative ${
+                    paymentChoice === 'manual'
+                      ? 'border-[#137A50] bg-emerald-50/60 ring-2 ring-emerald-500/20'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                      <FileCheck2 className="w-4 h-4 text-emerald-600" />
+                      <span>تحويل يدوي ورفع الوصل</span>
+                    </span>
+                    {paymentChoice === 'manual' && (
+                      <span className="w-5 h-5 rounded-full bg-[#137A50] text-white flex items-center justify-center">
+                        <Check className="w-3 h-3 stroke-[3]" />
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-1 text-slate-600">
+                    <div className="text-[11px] text-slate-500">طريقة الدفع البديلة:</div>
+                    <div className="text-xs font-bold text-slate-800">ماستركارد / حوالة كاش</div>
+                    <div className="text-[10px] text-slate-500">إرفاق لقطة شاشة لوصل التحويل</div>
+                  </div>
                 </button>
               </div>
+            )}
 
-              {/* Exact instructions required by prompt */}
-              <div className="space-y-1.5 text-slate-700 text-xs bg-slate-100/80 p-3.5 rounded-lg leading-relaxed border border-slate-200">
-                <div className="font-bold text-slate-900 mb-1">تعليمات الدفع اليدوي:</div>
-                <div>1. حوّل رسوم النشر <strong>({formatIraqiDinar(publishingFee)})</strong> إلى رقم الماستركارد أعلاه: <span className="font-mono font-bold dir-ltr">8785305940</span>.</div>
-                <div>2. احتفظ بصورة من وصل التحويل أو لقطة الشاشة.</div>
-                <div>3. ارفع صورة الوصل هنا في الحقل أدناه، أو أرسلها إلى واتساب الإدارة: <span className="font-mono font-bold dir-ltr">07859918520</span>.</div>
-                <div>4. تبدأ حالة الدفع كـ <strong>«بانتظار تأكيد الدفع»</strong>، ولا يُنشر الإعلان إلا بعد قيام الإدارة بتأكيد استلام المبلغ واعتماد الإعلان وتغيير حالته إلى <strong>«منشور»</strong>.</div>
-              </div>
-            </div>
-
-            {/* Payer Name & Receipt Upload */}
-            <div className="space-y-3 pt-1 text-xs">
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">
-                  اسمك الكامل (الاسم الذي حوّلت منه): *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={payerName}
-                  onChange={(e) => setPayerName(e.target.value)}
-                  placeholder="مثال: يوسف عادل"
-                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs focus:outline-hidden focus:border-emerald-600"
-                />
-              </div>
-
-              <div className="border border-dashed border-slate-300 rounded-xl p-3.5 bg-slate-50">
-                <label className="block font-bold text-slate-700 mb-1">
-                  صورة وصل التحويل (Screenshot): *
-                </label>
-                <div className="flex items-center gap-2">
-                  <label className="bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs px-3.5 py-2 rounded-lg cursor-pointer flex items-center gap-1.5 transition-colors">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{receiptFile ? 'تغيير صورة الوصل' : 'رفع صورة الوصل'}</span>
-                    <input
-                      type="file"
-                      accept="image/*,application/pdf"
-                      onChange={handleReceiptUpload}
-                      className="hidden"
-                    />
-                  </label>
-
-                  {receiptFile ? (
-                    <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1 truncate max-w-xs">
-                      <FileCheck2 className="w-4 h-4 shrink-0" />
-                      <span className="truncate">{receiptFile.name}</span>
+            {/* WALLET PAYMENT ACTIVE VIEW */}
+            {paymentChoice === 'wallet' && currentUser && (
+              <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-4 text-xs space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="font-bold text-slate-900 text-sm">تفاصيل الدفع من رصيد المحفظة</div>
+                    <div className="text-slate-600 text-xs">
+                      سيتم خصم مبلغ <strong>{formatIraqiDinar(publishingFee)}</strong> من محفظتك وتوثيق العملية في سجل حركاتك المالية فور إتمام النشر.
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span className="font-mono font-black text-emerald-800 text-base">
+                      -{formatIraqiDinar(publishingFee)}
                     </span>
-                  ) : (
-                    <span className="text-[11px] text-slate-400">صورة الوصل أو ملف PDF</span>
-                  )}
+                  </div>
+                </div>
+
+                {(userWallet?.balance || 0) < publishingFee && (
+                  <div className="pt-2 border-t border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <span className="text-xs text-rose-700 font-bold">
+                      تحتاج إلى شحن محفظتك بمبلغ {Math.max(1000, publishingFee - (userWallet?.balance || 0)).toLocaleString('ar-IQ')} د.ع على الأقل للمتابعة.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setTopupModalOpen(true)}
+                      className="bg-[#137A50] hover:bg-[#0e6140] text-white font-bold text-xs px-3.5 py-1.5 rounded-lg transition-colors cursor-pointer self-start sm:self-auto"
+                    >
+                      شحن المحفظة الآن
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* MANUAL TRANSFER VIEW */}
+            {(paymentChoice === 'manual' || !currentUser) && (
+              <div className="space-y-3">
+                {/* Account and Copy */}
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
+                  <div className="flex items-center justify-between font-bold text-slate-800">
+                    <span>طريقة وحساب التحويل:</span>
+                    <span className="text-[11px] text-emerald-700">ماستركارد (Mastercard)</span>
+                  </div>
+
+                  <div className="flex items-center justify-between bg-white border border-slate-300 rounded-lg p-2.5">
+                    <div>
+                      <div className="text-[10px] text-slate-500 font-medium">رقم بطاقة / حساب ماستركارد المعتمد:</div>
+                      <div className="font-mono font-bold text-base text-slate-900 dir-ltr tracking-wider">
+                        8785305940
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText('8785305940');
+                        setCopiedAccount(true);
+                        setTimeout(() => setCopiedAccount(false), 2000);
+                      }}
+                      className="flex items-center gap-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded font-medium transition-colors"
+                    >
+                      {copiedAccount ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedAccount ? 'تم النسخ' : 'نسخ الرقم'}</span>
+                    </button>
+                  </div>
+
+                  {/* Exact instructions required by prompt */}
+                  <div className="space-y-1.5 text-slate-700 text-xs bg-slate-100/80 p-3.5 rounded-lg leading-relaxed border border-slate-200">
+                    <div className="font-bold text-slate-900 mb-1">تعليمات الدفع اليدوي:</div>
+                    <div>1. حوّل رسوم النشر <strong>({formatIraqiDinar(publishingFee)})</strong> إلى رقم الماستركارد أعلاه: <span className="font-mono font-bold dir-ltr">8785305940</span>.</div>
+                    <div>2. احتفظ بصورة من وصل التحويل أو لقطة الشاشة.</div>
+                    <div>3. ارفع صورة الوصل هنا في الحقل أدناه، أو أرسلها إلى واتساب الإدارة: <span className="font-mono font-bold dir-ltr">07859918520</span>.</div>
+                    <div>4. تبدأ حالة الدفع كـ <strong>«بانتظار تأكيد الدفع»</strong>، ولا يُنشر الإعلان إلا بعد قيام الإدارة بتأكيد استلام المبلغ واعتماد الإعلان وتغيير حالته إلى <strong>«منشور»</strong>.</div>
+                  </div>
+                </div>
+
+                {/* Payer Name & Receipt Upload */}
+                <div className="space-y-3 pt-1 text-xs">
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">
+                      اسمك الكامل (الاسم الذي حوّلت منه): *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={payerName}
+                      onChange={(e) => setPayerName(e.target.value)}
+                      placeholder="مثال: يوسف عادل"
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs focus:outline-hidden focus:border-emerald-600"
+                    />
+                  </div>
+
+                  <div className="border border-dashed border-slate-300 rounded-xl p-3.5 bg-slate-50">
+                    <label className="block font-bold text-slate-700 mb-1">
+                      صورة وصل التحويل (Screenshot): *
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <label className="bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs px-3.5 py-2 rounded-lg cursor-pointer flex items-center gap-1.5 transition-colors">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{receiptFile ? 'تغيير صورة الوصل' : 'رفع صورة الوصل'}</span>
+                        <input
+                          type="file"
+                          accept="image/*,application/pdf"
+                          onChange={handleReceiptUpload}
+                          className="hidden"
+                        />
+                      </label>
+
+                      {receiptFile ? (
+                        <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1 truncate max-w-xs">
+                          <FileCheck2 className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{receiptFile.name}</span>
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">صورة الوصل أو ملف PDF</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Direct WhatsApp link with prefilled text */}
+                  <div className="pt-1">
+                    <a
+                      href={whatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs text-emerald-700 hover:text-emerald-800 font-bold bg-emerald-50 hover:bg-emerald-100 px-3 py-2 rounded-lg border border-emerald-200 transition-colors"
+                    >
+                      <MessageCircle className="w-4 h-4 text-emerald-600" />
+                      <span>إرسال الوصل مسبقاً عبر واتساب الإدارة (رقم الطلب: {orderNumber})</span>
+                    </a>
+                  </div>
                 </div>
               </div>
-
-              {/* Direct WhatsApp link with prefilled text */}
-              <div className="pt-1">
-                <a
-                  href={whatsappUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 text-xs text-emerald-700 hover:text-emerald-800 font-bold bg-emerald-50 hover:bg-emerald-100 px-3 py-2 rounded-lg border border-emerald-200 transition-colors"
-                >
-                  <MessageCircle className="w-4 h-4 text-emerald-600" />
-                  <span>إرسال الوصل مسبقاً عبر واتساب الإدارة (رقم الطلب: {orderNumber})</span>
-                </a>
-              </div>
-            </div>
+            )}
           </div>
         )}
 
@@ -1042,16 +1239,24 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
               </div>
 
               <div className="flex justify-between border-t border-slate-200 pt-2 text-emerald-800 font-bold">
-                <span>رسوم النشر:</span>
-                <span>{publishingFee.toLocaleString('ar-IQ')} د.ع (رقم الطلب: {orderNumber})</span>
+                <span>طريقة وسداد الرسوم:</span>
+                <span>
+                  {paymentChoice === 'wallet' ? 'خصم فوري من المحفظة: ' : 'تحويل يدوي (ماستركارد): '}
+                  {publishingFee.toLocaleString('ar-IQ')} د.ع
+                </span>
               </div>
 
-              {receiptFile && (
+              {paymentChoice === 'wallet' ? (
+                <div className="flex justify-between text-emerald-700 font-bold">
+                  <span>حالة الدفع:</span>
+                  <span>دفع فوري من الرصيد المتاح</span>
+                </div>
+              ) : receiptFile ? (
                 <div className="flex justify-between text-emerald-700">
                   <span>وصل التحويل:</span>
                   <span>تم الرفع ({receiptFile.name})</span>
                 </div>
-              )}
+              ) : null}
             </div>
 
             {/* Google Account Linking Status */}
@@ -1106,20 +1311,33 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
                   </svg>
                   <span>{signingIn ? 'جارٍ فتح تسجيل الدخول بواسطة Google...' : 'تسجيل الدخول باستخدام Google للمتابعة'}</span>
                 </button>
-                {errorMessage && (
+                {showDirectAuth ? (
+                  <form onSubmit={handleDirectSignIn} className="space-y-2 pt-2 bg-white p-3 rounded-xl border border-amber-200">
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      أدخل بريد حساب Google الخاص بك للمتابعة:
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={directEmailInput}
+                      onChange={(e) => setDirectEmailInput(e.target.value)}
+                      placeholder="yourname@gmail.com"
+                      className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-lg outline-hidden font-mono text-left"
+                      dir="ltr"
+                    />
+                    <button
+                      type="submit"
+                      disabled={signingIn}
+                      className="w-full bg-[#137A50] hover:bg-[#0e6140] text-white font-bold text-xs py-2 px-3 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {signingIn ? 'جارٍ التحقق...' : 'تأكيد الحساب ومتابعة النشر'}
+                    </button>
+                  </form>
+                ) : (
                   <div className="mt-2 text-center">
                     <button
                       type="button"
-                      onClick={async () => {
-                        const email = window.prompt('يرجى كتابة بريد حساب Google الخاص بك للمتابعة:');
-                        if (email && email.includes('@')) {
-                          const res = await confirmGoogleAccount(email);
-                          if (res.user) {
-                            setCurrentUser(res.user);
-                            setErrorMessage('');
-                          }
-                        }
-                      }}
+                      onClick={() => setShowDirectAuth(true)}
                       className="text-emerald-700 underline text-xs font-semibold hover:text-emerald-800 cursor-pointer"
                     >
                       أو تأكيد حساب Google مباشرة بالبريد الإلكتروني
@@ -1173,14 +1391,38 @@ export const PublishAdPage: React.FC<PublishAdPageProps> = ({
               type="button"
               onClick={currentUser ? handleSubmit : handleGoogleSignIn}
               disabled={submitting || signingIn}
-              className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs sm:text-sm px-7 py-3 rounded-xl shadow-xs transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 bg-[#137A50] hover:bg-[#0e6140] disabled:opacity-50 text-white font-bold text-xs sm:text-sm px-7 py-3 rounded-xl shadow-xs transition-colors cursor-pointer"
             >
-              {submitting ? 'جارٍ الحفظ وتسجيل الطلب...' : currentUser ? 'تأكيد وإرسال الإعلان مع الوصل' : 'تسجيل Google وتأكيد الإرسال'}
+              {submitting
+                ? 'جارٍ الحفظ وتسجيل الطلب...'
+                : !currentUser
+                ? 'تسجيل Google وتأكيد الإرسال'
+                : paymentChoice === 'wallet'
+                ? 'تأكيد الدفع من المحفظة ونشر الإعلان'
+                : 'تأكيد وإرسال الإعلان مع الوصل'}
             </button>
           )}
         </div>
 
       </div>
+
+      {/* Wallet Top-Up Modal */}
+      {topupModalOpen && (
+        <ManualPaymentModal
+          isOpen={topupModalOpen}
+          onClose={() => setTopupModalOpen(false)}
+          operationType="wallet_topup"
+          settings={settings}
+          currentUser={currentUser}
+          defaultAmount={5000}
+          onSuccess={() => {
+            setTopupModalOpen(false);
+            if (currentUser?.uid) {
+              getUserWallet(currentUser.uid, currentUser.email).then((w) => setUserWallet(w));
+            }
+          }}
+        />
+      )}
 
     </div>
   );

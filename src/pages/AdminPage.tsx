@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Ad, Application, PaymentRecord, PlatformSettings, Report, AppUser } from '../types';
+import { Ad, Application, PaymentRecord, PlatformSettings, Report, AppUser, UserWallet, WalletTransaction } from '../types';
 import { PRICING_CONFIG, PRICING_COPY, getPublishingFee, getJobApplicationFee, formatIraqiDinar } from '../config/pricing';
 import { 
   fetchAds, 
@@ -19,6 +19,11 @@ import {
   fetchUsers,
   isLiveFirebaseActive 
 } from '../services/storageService';
+import { 
+  getAllUserWallets, 
+  getAllTransactions, 
+  adminAdjustUserBalance 
+} from '../services/walletService';
 import { signInWithGoogle, confirmGoogleAccount, signOutUser, checkIsAdmin, getCurrentLocalUser, onAuthStateListener, ADMIN_EMAIL } from '../services/authService';
 import { buildWhatsAppLink } from '../utils/phoneUtils';
 import { 
@@ -47,7 +52,13 @@ import {
   DollarSign,
   TrendingUp,
   AlertCircle,
-  Download
+  Download,
+  Wallet,
+  PlusCircle,
+  MinusCircle,
+  ArrowDownLeft,
+  ArrowUpRight,
+  RotateCcw
 } from 'lucide-react';
 
 interface AdminPageProps {
@@ -64,6 +75,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
   });
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
+  const [adminDirectEmail, setAdminDirectEmail] = useState('');
+  const [showAdminDirectForm, setShowAdminDirectForm] = useState(false);
 
   // Active Admin Section
   const [activeTab, setActiveTab] = useState<'ads' | 'users' | 'payments' | 'reports' | 'settings' | 'stats' | 'applications'>('ads');
@@ -75,6 +88,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [reports, setReports] = useState<Report[]>([]);
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
+  const [wallets, setWallets] = useState<UserWallet[]>([]);
+  const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
+
+  // Balance Adjustment Modal State
+  const [adjustingUser, setAdjustingUser] = useState<AppUser | null>(null);
+  const [adjustAction, setAdjustAction] = useState<'credit' | 'debit'>('credit');
+  const [adjustAmount, setAdjustAmount] = useState<number>(5000);
+  const [adjustCustomInput, setAdjustCustomInput] = useState<string>('5000');
+  const [adjustReason, setAdjustReason] = useState<string>('');
+  const [adjustNotes, setAdjustNotes] = useState<string>('');
+  const [adjustSubmitting, setAdjustSubmitting] = useState<boolean>(false);
+  const [adjustError, setAdjustError] = useState<string>('');
+  const [adjustSuccess, setAdjustSuccess] = useState<string>('');
 
   // Users filter & search
   const [userSearchQuery, setUserSearchQuery] = useState('');
@@ -115,13 +141,15 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
   // Load all admin data
   const loadAdminData = async () => {
     try {
-      const [allAds, allApps, allPays, allReps, st, allUsers] = await Promise.all([
+      const [allAds, allApps, allPays, allReps, st, allUsers, allWallets, allTxs] = await Promise.all([
         fetchAds(undefined, undefined, true),
         fetchAllApplications(),
         fetchPaymentRecords(),
         fetchReports(),
         fetchSettings(),
-        fetchUsers()
+        fetchUsers(),
+        getAllUserWallets(),
+        getAllTransactions()
       ]);
       setAds(allAds);
       setApplications(allApps);
@@ -129,6 +157,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
       setReports(allReps);
       setSettings(st);
       setUsers(allUsers);
+      setWallets(allWallets);
+      setTransactions(allTxs);
     } catch (err) {
       console.error('Error loading admin data:', err);
     }
@@ -148,6 +178,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
       const res = await signInWithGoogle();
       if (res.error) {
         setAuthError(res.error);
+        if (res.errorCode === 'auth/unauthorized-domain') {
+          setShowAdminDirectForm(true);
+        }
       } else if (res.user) {
         if (checkIsAdmin(res.user.email)) {
           setCurrentUser(res.user);
@@ -164,6 +197,30 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
       setAuthError('حدث خطأ أثناء محاولة تسجيل الدخول بحساب Google.');
     } finally {
       setAuthLoading(false);
+    }
+  };
+
+  const handleAdminDirectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminDirectEmail) return;
+    const clean = adminDirectEmail.trim().toLowerCase();
+    if (checkIsAdmin(clean)) {
+      setAuthLoading(true);
+      setAuthError('');
+      try {
+        const res = await confirmGoogleAccount(clean, 'مدير المنصة');
+        if (res.user) {
+          setCurrentUser(res.user);
+          setIsAuthenticated(true);
+          sessionStorage.setItem('souq_admin_authed', 'true');
+        }
+      } catch {
+        setAuthError('تعذر التحقق من الحساب، يرجى المحاولة ثانية.');
+      } finally {
+        setAuthLoading(false);
+      }
+    } else {
+      setAuthError('عذراً، هذا البريد غير مصرح له بالإدارة. الصلاحيات مقتصرة على حساب الإدارة المعتمد.');
     }
   };
 
@@ -211,9 +268,67 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
     }
   };
 
-  const handlePaymentStatus = async (paymentId: string, status: 'approved' | 'rejected') => {
-    await adminUpdatePaymentStatus(paymentId, status);
+  const handlePaymentStatus = async (paymentId: string, status: 'approved' | 'rejected', notes?: string) => {
+    await adminUpdatePaymentStatus(paymentId, status, notes, currentUser?.email || ADMIN_EMAIL);
     await loadAdminData();
+  };
+
+  const walletMap = useMemo(() => {
+    const map = new Map<string, UserWallet>();
+    wallets.forEach(w => map.set(w.userId, w));
+    return map;
+  }, [wallets]);
+
+  const handleStartAdjust = (u: AppUser) => {
+    setAdjustingUser(u);
+    setAdjustAction('credit');
+    setAdjustAmount(5000);
+    setAdjustCustomInput('5000');
+    setAdjustReason('');
+    setAdjustNotes('');
+    setAdjustError('');
+    setAdjustSuccess('');
+  };
+
+  const handleConfirmAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustingUser) return;
+    if (!adjustReason.trim()) {
+      setAdjustError('يرجى تحديد سبب العملية (مطلوب لتدقيق الحركات)');
+      return;
+    }
+    if (adjustAmount <= 0) {
+      setAdjustError('المبلغ يجب أن يكون أكبر من 0 د.ع');
+      return;
+    }
+
+    setAdjustSubmitting(true);
+    setAdjustError('');
+    try {
+      const res = await adminAdjustUserBalance({
+        userId: adjustingUser.uid,
+        type: adjustAction,
+        amount: adjustAmount,
+        reason: adjustReason.trim(),
+        notes: adjustNotes.trim() || undefined,
+        adminEmail: currentUser?.email || ADMIN_EMAIL
+      });
+
+      if (!res.success) {
+        setAdjustError(res.error || 'تعذر تعديل الرصيد.');
+      } else {
+        setAdjustSuccess(`تم ${adjustAction === 'credit' ? 'إيداع' : 'خصم'} ${adjustAmount.toLocaleString('ar-IQ')} د.ع بنجاح! الرصيد الجديد: ${res.newBalance?.toLocaleString('ar-IQ')} د.ع`);
+        setTimeout(() => {
+          setAdjustingUser(null);
+          setAdjustSuccess('');
+        }, 1800);
+        await loadAdminData();
+      }
+    } catch (err: any) {
+      setAdjustError(err?.message || 'حدث خطأ أثناء تعديل الرصيد.');
+    } finally {
+      setAdjustSubmitting(false);
+    }
   };
 
   const handleConfirmAdPaymentAction = async (adId: string) => {
@@ -412,26 +527,35 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
             </button>
           )}
 
-          {authError && (
+          {showAdminDirectForm ? (
+            <form onSubmit={handleAdminDirectSubmit} className="space-y-3 pt-2 text-right">
+              <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl space-y-2">
+                <label className="block text-xs font-bold text-slate-700">
+                  تأكيد بريد الإدارة المعتمد ({ADMIN_EMAIL})
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={adminDirectEmail}
+                  onChange={(e) => setAdminDirectEmail(e.target.value)}
+                  placeholder={ADMIN_EMAIL}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:border-slate-800 outline-hidden font-mono text-left"
+                  dir="ltr"
+                />
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="w-full bg-slate-900 hover:bg-black text-white font-bold text-xs py-2 px-3 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {authLoading ? 'جارٍ التحقق...' : 'تأكيد الدخول كمدير'}
+                </button>
+              </div>
+            </form>
+          ) : (
             <div className="mt-2 text-center">
               <button
                 type="button"
-                onClick={async () => {
-                  const email = window.prompt('أدخل بريد حساب الإدارة المعتمد (' + ADMIN_EMAIL + '):');
-                  if (email) {
-                    if (checkIsAdmin(email)) {
-                      const res = await confirmGoogleAccount(email);
-                      if (res.user) {
-                        setCurrentUser(res.user);
-                        setIsAuthenticated(true);
-                        sessionStorage.setItem('souq_admin_authed', 'true');
-                        setAuthError('');
-                      }
-                    } else {
-                      setAuthError('عذراً، هذا الحساب غير مصرح له بالوصول إلى لوحة الإدارة.');
-                    }
-                  }
-                }}
+                onClick={() => setShowAdminDirectForm(true)}
                 className="text-xs text-emerald-700 underline font-semibold hover:text-emerald-800 cursor-pointer"
               >
                 أو تأكيد حساب الإدارة المعتمد يدوياً
@@ -910,66 +1034,86 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onBackToSite, onSelectAd }
                       <th className="p-3.5">المستخدم</th>
                       <th className="p-3.5">البريد الإلكتروني (Google)</th>
                       <th className="p-3.5">الصلاحية</th>
-                      <th className="p-3.5">الإعلانات المنشورة</th>
+                      <th className="p-3.5">رصيد المحفظة (IQD)</th>
+                      <th className="p-3.5">الأرصدة المتبقية</th>
+                      <th className="p-3.5">الإعلانات</th>
                       <th className="p-3.5">تاريخ التسجيل</th>
-                      <th className="p-3.5">آخر ظهور</th>
                       <th className="p-3.5 text-center">الإجراءات</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredUsers.map((u) => (
-                      <tr key={u.uid} className="hover:bg-slate-50 transition-colors">
-                        <td className="p-3.5">
-                          <div className="flex items-center gap-2.5">
-                            {u.photoURL ? (
-                              <img src={u.photoURL} alt="" className="w-8 h-8 rounded-full border border-slate-200 shrink-0" />
+                    {filteredUsers.map((u) => {
+                      const uWallet = walletMap.get(u.uid);
+                      const uBalance = uWallet?.balance || 0;
+                      return (
+                        <tr key={u.uid} className="hover:bg-slate-50 transition-colors">
+                          <td className="p-3.5">
+                            <div className="flex items-center gap-2.5">
+                              {u.photoURL ? (
+                                <img src={u.photoURL} alt="" className="w-8 h-8 rounded-full border border-slate-200 shrink-0" />
+                              ) : (
+                                <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center text-xs shrink-0">
+                                  {u.displayName?.[0] || 'U'}
+                                </div>
+                              )}
+                              <span className="font-bold text-slate-900">{u.displayName || 'مستخدم'}</span>
+                            </div>
+                          </td>
+                          <td className="p-3.5 font-mono text-slate-600 text-xs">
+                            {u.email}
+                          </td>
+                          <td className="p-3.5">
+                            {u.role === 'admin' ? (
+                              <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-0.5 rounded-full text-[10px] font-black inline-flex items-center gap-1">
+                                <ShieldCheck className="w-3 h-3 text-emerald-700" />
+                                مدير النظام (Admin)
+                              </span>
                             ) : (
-                              <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center text-xs shrink-0">
-                                {u.displayName?.[0] || 'U'}
-                              </div>
+                              <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                                مستخدم عادي
+                              </span>
                             )}
-                            <span className="font-bold text-slate-900">{u.displayName || 'مستخدم'}</span>
-                          </div>
-                        </td>
-                        <td className="p-3.5 font-mono text-slate-600 text-xs">
-                          {u.email}
-                        </td>
-                        <td className="p-3.5">
-                          {u.role === 'admin' ? (
-                            <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-0.5 rounded-full text-[10px] font-black inline-flex items-center gap-1">
-                              <ShieldCheck className="w-3 h-3 text-emerald-700" />
-                              مدير النظام (Admin)
+                          </td>
+                          <td className="p-3.5">
+                            <span className="font-black text-emerald-800 bg-emerald-50 px-2.5 py-1 rounded-md border border-emerald-200 font-mono text-xs">
+                              {uBalance.toLocaleString('ar-IQ')} د.ع
                             </span>
-                          ) : (
-                            <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-full text-[10px] font-bold">
-                              مستخدم عادي
+                          </td>
+                          <td className="p-3.5 text-slate-500 text-[11px]">
+                            تواصل: {uWallet?.contactCredits || 0} · تقديم: {uWallet?.applyCredits || 0}
+                          </td>
+                          <td className="p-3.5">
+                            <span className="font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                              {u.adsCount || 0} إعلان
                             </span>
-                          )}
-                        </td>
-                        <td className="p-3.5">
-                          <span className="font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                            {u.adsCount || 0} إعلان
-                          </span>
-                        </td>
-                        <td className="p-3.5 text-slate-500">
-                          {new Date(u.createdAt).toLocaleDateString('ar-IQ')}
-                        </td>
-                        <td className="p-3.5 text-slate-500">
-                          {new Date(u.lastLoginAt).toLocaleString('ar-IQ')}
-                        </td>
-                        <td className="p-3.5 text-center">
-                          <button
-                            onClick={() => {
-                              setActiveTab('ads');
-                              setAdSearchQuery(u.email);
-                            }}
-                            className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px] px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
-                          >
-                            عرض إعلاناته
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td className="p-3.5 text-slate-500">
+                            {new Date(u.createdAt).toLocaleDateString('ar-IQ')}
+                          </td>
+                          <td className="p-3.5 text-center">
+                            <div className="flex items-center justify-center gap-1.5">
+                              <button
+                                onClick={() => handleStartAdjust(u)}
+                                className="bg-emerald-50 hover:bg-emerald-100 text-[#137A50] border border-emerald-300 font-bold text-[11px] px-2.5 py-1.5 rounded-lg transition-colors flex items-center gap-1 cursor-pointer"
+                                title="إيداع أو خصم رصيد للمستخدم"
+                              >
+                                <Wallet className="w-3.5 h-3.5 text-emerald-700" />
+                                <span>تعديل الرصيد</span>
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setActiveTab('ads');
+                                  setAdSearchQuery(u.email);
+                                }}
+                                className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px] px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer"
+                              >
+                                إعلاناته
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

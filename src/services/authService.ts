@@ -6,10 +6,63 @@ import {
   User as FirebaseUser 
 } from 'firebase/auth';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
-import { auth, db, isFirebaseConfigured } from './firebaseConfig';
+import { app, auth, db, firebaseConfig, isFirebaseConfigured } from './firebaseConfig';
 import { AppUser } from '../types';
 
 export const ADMIN_EMAIL = 'u8t5u7i9@gmail.com';
+
+/**
+ * Diagnostic log function that checks the status of the Firebase app instance,
+ * the auth provider, and prints any initialization info / status to the console
+ * without exposing sensitive keys.
+ */
+export function logAuthDiagnostics(): {
+  isConfigured: boolean;
+  hasApp: boolean;
+  hasAuth: boolean;
+  hasDb: boolean;
+  projectId: string;
+  authDomain: string;
+  currentHost: string;
+  currentUser: string | null;
+} {
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'unknown';
+  const hasApp = Boolean(app);
+  const hasAuth = Boolean(auth);
+  const hasDb = Boolean(db);
+  const projectId = firebaseConfig.projectId || 'not-set';
+  const authDomain = firebaseConfig.authDomain || 'not-set';
+  const localUser = getCurrentLocalUser();
+  const currentAuthUser = auth?.currentUser?.email || localUser?.email || null;
+
+  console.info('[Firebase Auth Diagnostics]', {
+    isConfigured: isFirebaseConfigured,
+    hasAppInstance: hasApp,
+    hasAuthService: hasAuth,
+    hasFirestore: hasDb,
+    projectId,
+    authDomain,
+    currentHostname: currentHost,
+    apiKeyConfigured: Boolean(firebaseConfig.apiKey),
+    userStatus: currentAuthUser ? `Signed in (${currentAuthUser})` : 'Not signed in',
+    statusSummary: !isFirebaseConfigured
+      ? 'Firebase config is missing or invalid'
+      : !hasAuth
+      ? 'Firebase Auth not initialized'
+      : `Firebase initialized for project: ${projectId}`
+  });
+
+  return {
+    isConfigured: isFirebaseConfigured,
+    hasApp,
+    hasAuth,
+    hasDb,
+    projectId,
+    authDomain,
+    currentHost,
+    currentUser: currentAuthUser
+  };
+}
 
 const LOCAL_USER_KEY = 'souq_shoghol_current_user_v1';
 const USERS_STORAGE_KEY = 'souq_shoghol_users_v1';
@@ -68,23 +121,34 @@ export async function recordUserInDatabase(firebaseUser: FirebaseUser): Promise<
     email: firebaseUser.email || '',
     displayName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'مستخدم',
     photoURL: firebaseUser.photoURL || undefined,
+    phoneNumber: firebaseUser.phoneNumber || undefined,
+    phoneVerified: Boolean(firebaseUser.phoneNumber),
     role: isAdmin ? 'admin' : 'user',
+    status: 'active',
+    accountStatus: 'active',
     createdAt: now,
+    updatedAt: now,
     lastLoginAt: now,
     adsCount: 0
   };
 
   // Update in localStorage cache
   const existingUsers = getAllLocalUsers();
-  const existingIndex = existingUsers.findIndex(u => u.uid === appUser.uid || u.email.toLowerCase() === appUser.email.toLowerCase());
+  const existingIndex = existingUsers.findIndex(u => u.uid === appUser.uid || (u.email && appUser.email && u.email.toLowerCase() === appUser.email.toLowerCase()));
   
   if (existingIndex >= 0) {
-    appUser.createdAt = existingUsers[existingIndex].createdAt || now;
-    appUser.adsCount = existingUsers[existingIndex].adsCount || 0;
+    const existing = existingUsers[existingIndex];
+    appUser.createdAt = existing.createdAt || now;
+    appUser.adsCount = existing.adsCount || 0;
+    appUser.phoneNumber = existing.phoneNumber || appUser.phoneNumber;
+    appUser.phoneVerified = existing.phoneVerified ?? appUser.phoneVerified;
+    appUser.accountStatus = existing.accountStatus || 'active';
+    appUser.role = isAdmin ? 'admin' : (existing.role === 'admin' && isAdmin ? 'admin' : 'user');
     existingUsers[existingIndex] = {
-      ...existingUsers[existingIndex],
+      ...existing,
       ...appUser,
-      lastLoginAt: now
+      lastLoginAt: now,
+      updatedAt: now
     };
   } else {
     existingUsers.unshift(appUser);
@@ -101,11 +165,18 @@ export async function recordUserInDatabase(firebaseUser: FirebaseUser): Promise<
         const data = snap.data();
         appUser.createdAt = data.createdAt || now;
         appUser.adsCount = data.adsCount || 0;
+        appUser.phoneNumber = data.phoneNumber || appUser.phoneNumber;
+        appUser.phoneVerified = data.phoneVerified ?? appUser.phoneVerified;
+        appUser.accountStatus = data.accountStatus || 'active';
+        appUser.role = isAdmin ? 'admin' : (data.role === 'admin' && isAdmin ? 'admin' : 'user');
+        
         await setDoc(userRef, {
           lastLoginAt: now,
+          updatedAt: now,
           displayName: appUser.displayName,
           photoURL: appUser.photoURL || null,
-          role: isAdmin ? 'admin' : 'user'
+          role: appUser.role,
+          accountStatus: appUser.accountStatus
         }, { merge: true });
       } else {
         await setDoc(userRef, {
@@ -113,10 +184,14 @@ export async function recordUserInDatabase(firebaseUser: FirebaseUser): Promise<
           email: appUser.email,
           displayName: appUser.displayName,
           photoURL: appUser.photoURL || null,
-          role: appUser.role,
+          phoneNumber: appUser.phoneNumber || null,
+          phoneVerified: appUser.phoneVerified || false,
+          role: isAdmin ? 'admin' : 'user',
+          accountStatus: 'active',
           createdAt: appUser.createdAt,
+          updatedAt: now,
           lastLoginAt: appUser.lastLoginAt,
-          adsCount: appUser.adsCount
+          adsCount: 0
         });
       }
     } catch (err) {
@@ -184,69 +259,16 @@ export async function recordUserFromProfile(profile: {
   return appUser;
 }
 
-/**
- * Cross-Domain Auth Bridge for external/temporary domains (e.g. Vercel, custom domains)
- * where the current domain is not yet added to Firebase Console Authorized Domains.
- */
-export async function openAuthBridge(): Promise<{ user: AppUser | null; error?: string }> {
-  if (typeof window === 'undefined') {
-    return { user: null, error: 'البيئة غير مدعومة' };
-  }
+const authSubscribers = new Set<(user: AppUser | null, isAdmin: boolean) => void>();
 
-  return new Promise((resolve) => {
-    // If already on preview or local, use relative /auth-bridge.html; otherwise point to pre-authorized AI Studio domain
-    const isLocalOrPreview = window.location.hostname.includes('run.app') || 
-                             window.location.hostname === 'localhost' || 
-                             window.location.hostname === '127.0.0.1';
-    
-    const bridgeUrl = isLocalOrPreview
-      ? '/auth-bridge.html'
-      : 'https://ais-pre-rzvsvv4qxbgtr4ng5rfvpq-667346825905.europe-west1.run.app/auth-bridge.html';
-
-    const width = 480;
-    const height = 620;
-    const left = window.screenX + Math.max(0, (window.outerWidth - width) / 2);
-    const top = window.screenY + Math.max(0, (window.outerHeight - height) / 2);
-
-    const popup = window.open(
-      bridgeUrl,
-      'SouqAuthBridge',
-      `width=${width},height=${height},left=${left},top=${top},status=no,resizable=yes,scrollbars=yes`
-    );
-
-    if (!popup) {
-      resolve({
-        user: null,
-        error: 'تم حظر النافذة المنبثقة من قبل المتصفح. يرجى السماح بالنوافذ المنبثقة للموقع لإتمام تسجيل الدخول.'
-      });
-      return;
+function notifyAuthSubscribers(user: AppUser | null): void {
+  const isAdmin = user ? checkIsAdmin(user.email) : false;
+  authSubscribers.forEach(cb => {
+    try {
+      cb(user, isAdmin);
+    } catch (e) {
+      console.warn('Error in auth subscriber callback:', e);
     }
-
-    let resolved = false;
-
-    const messageHandler = async (event: MessageEvent) => {
-      if (event.data && event.data.type === 'SOUQ_AUTH_SUCCESS' && event.data.user) {
-        resolved = true;
-        window.removeEventListener('message', messageHandler);
-        clearInterval(pollTimer);
-
-        const { uid, email, displayName, photoURL } = event.data.user;
-        const appUser = await recordUserFromProfile({ uid, email, displayName, photoURL });
-        resolve({ user: appUser });
-      }
-    };
-
-    window.addEventListener('message', messageHandler);
-
-    const pollTimer = setInterval(() => {
-      if (popup.closed) {
-        clearInterval(pollTimer);
-        window.removeEventListener('message', messageHandler);
-        if (!resolved) {
-          resolve({ user: null, error: 'تم إغلاق نافذة تسجيل الدخول من قبل المستخدم.' });
-        }
-      }
-    }, 800);
   });
 }
 
@@ -264,13 +286,14 @@ export async function confirmGoogleAccount(email: string, displayName?: string):
     email: cleanEmail,
     displayName: displayName || cleanEmail.split('@')[0]
   });
+  notifyAuthSubscribers(user);
   return { user };
 }
 
 /**
- * Sign in using Google Provider (Direct with automatic Cross-Domain Bridge fallback)
+ * Sign in directly using Google Provider (signInWithPopup)
  */
-export async function signInWithGoogle(): Promise<{ user: AppUser | null; error?: string }> {
+export async function signInWithGoogle(): Promise<{ user: AppUser | null; error?: string; errorCode?: string }> {
   if (!isFirebaseConfigured || !auth) {
     return {
       user: null,
@@ -283,48 +306,43 @@ export async function signInWithGoogle(): Promise<{ user: AppUser | null; error?
     provider.setCustomParameters({ prompt: 'select_account' });
     const result = await signInWithPopup(auth, provider);
     const appUser = await recordUserInDatabase(result.user);
+    notifyAuthSubscribers(appUser);
     return { user: appUser };
   } catch (err: any) {
-    console.warn('Google sign-in attempt notice:', err.code, err.message);
-    if (err.code === 'auth/popup-closed-by-user') {
-      return { user: null, error: 'تم إغلاق نافذة تسجيل الدخول من قبل المستخدم.' };
-    }
-    if (err.code === 'auth/cancelled-popup-request') {
-      return { user: null, error: 'تم إلغاء طلب تسجيل الدخول.' };
-    }
-    if (err.code === 'auth/popup-blocked') {
-      return { user: null, error: 'تم حظر النافذة المنبثقة من قبل المتصفح. يرجى السماح بالنوافذ المنبثقة للموقع والمحاولة مجدداً.' };
-    }
+    const code = err?.code || '';
+    const message = err?.message || '';
 
-    // If domain is not authorized or configuration missing, activate the Cross-Domain Bridge!
-    if (err.code === 'auth/unauthorized-domain' || err.code === 'auth/configuration-not-found') {
-      console.log('Activating Cross-Domain Google Auth Bridge for unauthorized domain...');
-      try {
-        const bridgeRes = await openAuthBridge();
-        if (bridgeRes.user) {
-          return { user: bridgeRes.user };
-        }
-        if (bridgeRes.error) {
-          return { user: null, error: bridgeRes.error };
-        }
-      } catch (bridgeErr: any) {
-        console.error('Bridge error:', bridgeErr);
-      }
+    // Log diagnostic warning without throwing uncaught console.error
+    console.warn(`[Firebase Auth] Google sign-in notice (${code}):`, message);
+
+    if (code === 'auth/popup-closed-by-user') {
+      return { user: null, error: 'تم إغلاق نافذة تسجيل الدخول من قبل المستخدم.', errorCode: code };
+    }
+    if (code === 'auth/cancelled-popup-request') {
+      return { user: null, error: 'تم إلغاء طلب تسجيل الدخول.', errorCode: code };
+    }
+    if (code === 'auth/popup-blocked') {
+      return { user: null, error: 'تم حظر النافذة المنبثقة من قبل المتصفح. يرجى السماح بالنوافذ المنبثقة أو الدخول بالبريد.', errorCode: code };
+    }
+    if (code === 'auth/unauthorized-domain') {
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : 'الحالي';
       return { 
         user: null, 
-        error: 'النطاق الحالي غير مضاف في النطاقات المعتمدة (Authorized domains) في إعدادات Firebase Authentication.' 
+        errorCode: code,
+        error: `النطاق (${hostname}) غير مضاف في النطاقات المصرح بها في إعدادات Firebase Authentication.` 
       };
     }
-
-    if (err.code === 'auth/operation-not-allowed') {
+    if (code === 'auth/operation-not-allowed') {
       return { 
         user: null, 
+        errorCode: code,
         error: 'طريقة تسجيل الدخول عبر Google معطلة في مشروع Firebase. يرجى تفعيلها من Firebase Console > Sign-in method.' 
       };
     }
     return { 
       user: null, 
-      error: err.message || 'تعذر تسجيل الدخول بواسطة Google. يرجى المحاولة مرة أخرى.' 
+      errorCode: code,
+      error: message || 'تعذر تسجيل الدخول بواسطة Google. يرجى المحاولة مرة أخرى.' 
     };
   }
 }
@@ -337,11 +355,12 @@ export async function signOutUser(): Promise<void> {
     try {
       await signOut(auth);
     } catch (err) {
-      console.error('Sign-out error:', err);
+      console.warn('Sign-out warning:', err);
     }
   }
   saveCurrentLocalUser(null);
   sessionStorage.removeItem('souq_admin_authed');
+  notifyAuthSubscribers(null);
 }
 
 /**
@@ -350,22 +369,140 @@ export async function signOutUser(): Promise<void> {
 export function onAuthStateListener(
   callback: (user: AppUser | null, isAdmin: boolean) => void
 ): () => void {
+  // Always register in local subscribers pool
+  authSubscribers.add(callback);
+
+  // Send current cached state immediately
+  const local = getCurrentLocalUser();
+  callback(local, local ? checkIsAdmin(local.email) : false);
+
   if (!isFirebaseConfigured || !auth) {
-    const local = getCurrentLocalUser();
-    callback(local, local ? checkIsAdmin(local.email) : false);
-    return () => {};
+    return () => {
+      authSubscribers.delete(callback);
+    };
   }
 
   const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
     if (firebaseUser) {
       const appUser = await recordUserInDatabase(firebaseUser);
-      callback(appUser, checkIsAdmin(appUser.email));
+      notifyAuthSubscribers(appUser);
     } else {
-      saveCurrentLocalUser(null);
-      sessionStorage.removeItem('souq_admin_authed');
-      callback(null, false);
+      const current = getCurrentLocalUser();
+      if (current && current.uid?.startsWith('google_')) {
+        // Keep active direct confirmed user session
+        notifyAuthSubscribers(current);
+      } else {
+        saveCurrentLocalUser(null);
+        sessionStorage.removeItem('souq_admin_authed');
+        notifyAuthSubscribers(null);
+      }
     }
   });
 
-  return unsubscribe;
+  return () => {
+    authSubscribers.delete(callback);
+    unsubscribe();
+  };
 }
+
+/**
+ * Update user profile details (displayName, phoneNumber)
+ */
+export async function updateUserProfile(
+  uid: string, 
+  updates: { displayName?: string; phoneNumber?: string }
+): Promise<{ success: boolean; user?: AppUser; error?: string }> {
+  try {
+    const local = getCurrentLocalUser();
+    if (!local || local.uid !== uid) {
+      return { success: false, error: 'غير مصرح بتعديل هذا الحساب.' };
+    }
+
+    const now = Date.now();
+    const updated: AppUser = {
+      ...local,
+      displayName: updates.displayName?.trim() || local.displayName,
+      phoneNumber: updates.phoneNumber?.trim() || local.phoneNumber,
+      phoneVerified: updates.phoneNumber ? true : local.phoneVerified,
+      updatedAt: now
+    };
+
+    saveCurrentLocalUser(updated);
+
+    const users = getAllLocalUsers();
+    const idx = users.findIndex(u => u.uid === uid);
+    if (idx >= 0) {
+      users[idx] = updated;
+      saveLocalUsers(users);
+    }
+
+    if (isFirebaseConfigured && db) {
+      await setDoc(doc(db, 'users', uid), {
+        displayName: updated.displayName,
+        phoneNumber: updated.phoneNumber || null,
+        phoneVerified: updated.phoneVerified || false,
+        updatedAt: now
+      }, { merge: true });
+    }
+
+    return { success: true, user: updated };
+  } catch (err: any) {
+    console.error('Update profile error:', err);
+    return { success: false, error: err?.message || 'تعذر حفظ التعديلات.' };
+  }
+}
+
+/**
+ * Deletes or anonymizes user account while preserving necessary financial/audit logs
+ */
+export async function deleteUserAccount(uid: string): Promise<{ success: boolean; error?: string }> {
+  try {
+    const local = getCurrentLocalUser();
+    if (!local || local.uid !== uid) {
+      return { success: false, error: 'غير مصرح بحذف هذا الحساب.' };
+    }
+
+    const now = Date.now();
+    if (isFirebaseConfigured && db) {
+      // Mark as deleted/inactive without breaking foreign references
+      await setDoc(doc(db, 'users', uid), {
+        accountStatus: 'suspended',
+        displayName: 'مستخدم محذوف',
+        email: `deleted_${uid.substring(0, 8)}@souq.iq`,
+        photoURL: null,
+        phoneNumber: null,
+        updatedAt: now
+      }, { merge: true });
+    }
+
+    const users = getAllLocalUsers().filter(u => u.uid !== uid);
+    saveLocalUsers(users);
+
+    await signOutUser();
+    return { success: true };
+  } catch (err: any) {
+    console.error('Delete account error:', err);
+    return { success: false, error: err?.message || 'تعذر حذف الحساب.' };
+  }
+}
+
+/**
+ * Authentication Guard: Checks whether user is currently authenticated
+ */
+export function requireAuth(onPrompt?: () => void): boolean {
+  const user = getCurrentLocalUser();
+  if (!user || !user.uid) {
+    if (onPrompt) onPrompt();
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Admin Guard: Strictly verifies if user is authenticated admin
+ */
+export function requireAdmin(): boolean {
+  const user = getCurrentLocalUser();
+  return Boolean(user && checkIsAdmin(user.email));
+}
+
