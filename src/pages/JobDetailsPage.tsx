@@ -59,6 +59,7 @@ export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
   const [receiptFile, setReceiptFile] = useState<{ name: string; dataUrl: string } | null>(null);
   const [orderNumber, setOrderNumber] = useState('');
   const [copiedAccount, setCopiedAccount] = useState(false);
+  const [copiedAdLink, setCopiedAdLink] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [isSaved, setIsSaved] = useState<boolean>(() => isAdSaved(ad.id, currentUser?.uid));
 
@@ -420,6 +421,84 @@ export const JobDetailsPage: React.FC<JobDetailsPageProps> = ({
             </div>
           </div>
         )}
+
+        {/* Quick Social Share Strip */}
+        <div className="bg-slate-50 border border-slate-200/90 rounded-xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+              <Share2 className="w-4 h-4 text-emerald-600" />
+              <span>مشاركة هذه الوظيفة مع الآخرين:</span>
+            </span>
+            {copiedAdLink && (
+              <span className="text-[11px] text-emerald-700 font-bold animate-in fade-in flex items-center gap-1">
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                تم نسخ الرابط!
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={`https://api.whatsapp.com/send?text=${encodeURIComponent(
+                `فرصة عمل: ${ad.title} (${ad.organizationName || 'جهة العمل'}) — ${ad.province}\nرابط التفاصيل:\n${typeof window !== 'undefined' ? window.location.origin : 'https://souq.iq'}/job/${ad.id}`
+              )}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold transition-colors"
+            >
+              <MessageCircle className="w-4 h-4 text-emerald-600" />
+              <span>واتساب</span>
+            </a>
+
+            <a
+              href={`https://t.me/share/url?url=${encodeURIComponent(
+                `${typeof window !== 'undefined' ? window.location.origin : 'https://souq.iq'}/job/${ad.id}`
+              )}&text=${encodeURIComponent(`فرصة عمل: ${ad.title} — ${ad.province}`)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-bold transition-colors"
+            >
+              <Send className="w-3.5 h-3.5 text-sky-600" />
+              <span>تيليغرام</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={async () => {
+                const url = `${typeof window !== 'undefined' ? window.location.origin : 'https://souq.iq'}/job/${ad.id}`;
+                try {
+                  await navigator.clipboard.writeText(url);
+                  setCopiedAdLink(true);
+                  setTimeout(() => setCopiedAdLink(false), 2500);
+                } catch {
+                  // Fallback
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
+            >
+              {copiedAdLink ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>تم النسخ</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5 text-slate-500" />
+                  <span>نسخ الرابط</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShareModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer mr-auto"
+            >
+              <Share2 className="w-3.5 h-3.5 text-slate-500" />
+              <span>خيارات إضافية...</span>
+            </button>
+          </div>
+        </div>
 
         {/* Expiry Details & Footer Actions */}
         <div className="text-xs text-slate-400 bg-slate-50 border border-slate-100 p-3.5 rounded-xl flex flex-wrap items-center justify-between gap-3">

@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { Ad, PlatformSettings } from '../types';
+import { Ad, PlatformSettings, AppUser } from '../types';
 import { fetchAds } from '../services/storageService';
 import { FilterBar } from '../components/FilterBar';
 import { JobCard } from '../components/JobCard';
 import { SeekerCard } from '../components/SeekerCard';
+import { JobAlertModal } from '../components/JobAlertModal';
+import { JobAlertBanner } from '../components/JobAlertBanner';
 import { 
   Briefcase, 
   Search, 
@@ -17,7 +19,8 @@ import {
   FileCheck2, 
   MessageCircle, 
   AlertCircle,
-  ArrowLeft
+  ArrowLeft,
+  Bell
 } from 'lucide-react';
 
 interface HomePageProps {
@@ -26,6 +29,7 @@ interface HomePageProps {
   onSelectAd: (ad: Ad) => void;
   onReportAd: (ad: Ad) => void;
   settings: PlatformSettings;
+  currentUser?: AppUser | null;
 }
 
 export const HomePage: React.FC<HomePageProps> = ({
@@ -33,10 +37,14 @@ export const HomePage: React.FC<HomePageProps> = ({
   onNavigate,
   onSelectAd,
   onReportAd,
-  settings
+  settings,
+  currentUser
 }) => {
   // Mode: 'job' means user is looking for jobs ("أبحث عن عمل"), 'seeker' means user is an employer looking for candidates ("لديّ وظيفة")
   const [activeMode, setActiveMode] = useState<'job' | 'seeker'>(initialMode);
+  
+  // Alert modal state
+  const [alertModalOpen, setAlertModalOpen] = useState(false);
   
   // Filter states
   const [searchQuery, setSearchQuery] = useState('');
@@ -376,8 +384,20 @@ export const HomePage: React.FC<HomePageProps> = ({
             </p>
           </div>
 
-          <div className="hidden sm:inline-block text-xs font-bold text-slate-500 bg-slate-100 px-3 py-1.5 rounded-lg self-start sm:self-auto">
-            {ads.length} {activeMode === 'job' ? 'فرصة عمل معتمدة' : 'باحث عن عمل'}
+          <div className="flex items-center gap-2 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setAlertModalOpen(true)}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 px-3 py-1.5 rounded-lg transition-colors cursor-pointer shadow-2xs"
+              title="تفعيل تنبيهات البريد الإلكتروني للوظائف"
+            >
+              <Bell className="w-3.5 h-3.5 text-emerald-600" />
+              <span>تنبيهات البريد للوظائف</span>
+            </button>
+
+            <div className="hidden sm:inline-block text-xs font-bold text-slate-500 bg-slate-100 px-3 py-1.5 rounded-lg">
+              {ads.length} {activeMode === 'job' ? 'فرصة عمل معتمدة' : 'باحث عن عمل'}
+            </div>
           </div>
         </div>
 
@@ -399,6 +419,15 @@ export const HomePage: React.FC<HomePageProps> = ({
           onExperienceChange={setExperience}
           onReset={handleResetFilters}
         />
+
+        {/* Job Email Alerts Banner (displayed when browsing jobs) */}
+        {activeMode === 'job' && (
+          <JobAlertBanner
+            onOpenAlertModal={() => setAlertModalOpen(true)}
+            currentKeyword={searchQuery}
+            currentProvince={province}
+          />
+        )}
 
         {/* Error State */}
         {error && (
@@ -459,24 +488,28 @@ export const HomePage: React.FC<HomePageProps> = ({
             </div>
           </div>
         ) : (
-          /* Cards Grid */
+          /* Cards Grid with Staggered Fade-in Animation */
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {ads.map((ad) => (
-              activeMode === 'job' ? (
-                <JobCard
-                  key={ad.id}
-                  ad={ad}
-                  onSelect={onSelectAd}
-                  onReport={onReportAd}
-                />
-              ) : (
-                <SeekerCard
-                  key={ad.id}
-                  ad={ad}
-                  onSelect={onSelectAd}
-                  onReport={onReportAd}
-                />
-              )
+            {ads.map((ad, idx) => (
+              <div
+                key={`${activeMode}-${ad.id}`}
+                className="animate-card-fade fill-mode-both"
+                style={{ animationDelay: `${Math.min(idx * 50, 450)}ms` }}
+              >
+                {activeMode === 'job' ? (
+                  <JobCard
+                    ad={ad}
+                    onSelect={onSelectAd}
+                    onReport={onReportAd}
+                  />
+                ) : (
+                  <SeekerCard
+                    ad={ad}
+                    onSelect={onSelectAd}
+                    onReport={onReportAd}
+                  />
+                )}
+              </div>
             ))}
           </div>
         )}
@@ -545,6 +578,17 @@ export const HomePage: React.FC<HomePageProps> = ({
           صُممت هذه المنصة لتكون البديل المنظم لمجموعات فيسبوك العشوائية، تحفظ خصوصية الأرقام، وتمنح كل ذي حق حقه في إيجاد فرصة عمل كريمة وموظفين أكفاء.
         </p>
       </section>
+
+      {/* Job Email Alerts Modal */}
+      <JobAlertModal
+        isOpen={alertModalOpen}
+        onClose={() => setAlertModalOpen(false)}
+        currentUser={currentUser}
+        initialKeyword={searchQuery}
+        initialProvince={province}
+        initialJobType={jobType}
+        onSelectJob={onSelectAd}
+      />
 
     </div>
   );

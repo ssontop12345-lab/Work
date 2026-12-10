@@ -240,6 +240,26 @@ export type PaymentMethodType =
   | 'wallet_balance'
   | 'other';
 
+export type JobAlertFrequency = 'instant' | 'daily' | 'weekly';
+
+export interface JobAlert {
+  id: string;
+  email: string;
+  keyword?: string;
+  jobType?: string;
+  province?: string;
+  district?: string;
+  minSalary?: number;
+  frequency: JobAlertFrequency;
+  active: boolean;
+  userId?: string;
+  userName?: string;
+  createdAt: number;
+  updatedAt?: number;
+  lastNotifiedAt?: number;
+  matchCount?: number;
+}
+
 export interface PaymentRecord {
   id: string;
   orderNumber: string; // e.g. PAY-482910

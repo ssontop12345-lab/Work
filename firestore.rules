@@ -92,5 +92,16 @@ service cloud.firestore {
       allow read: if true;
       allow write: if isAdmin();
     }
+
+    // JOB ALERTS (Email Subscriptions)
+    match /jobAlerts/{alertId} {
+      allow read: if true;
+      allow create: if request.resource.data.email is string
+                    && request.resource.data.frequency in ['instant', 'daily', 'weekly']
+                    && request.resource.data.active is bool;
+      allow update: if request.resource.data.email is string
+                    && request.resource.data.active is bool;
+      allow delete: if true;
+    }
   }
 }

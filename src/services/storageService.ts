@@ -13,7 +13,9 @@ import {
   JobVacancyStatus,
   UserModerationStatus,
   ApplicantProfileSnapshot,
-  AppNotification
+  AppNotification,
+  JobAlert,
+  PaymentMethodType
 } from '../types';
 import { INITIAL_ADS, INITIAL_PUBLISH_CODES, INITIAL_SETTINGS } from '../data/initialData';
 import { generateManagementCode, generatePublishCodeString, normalizeIraqiPhone, generateOrderNumber, validateIraqiPhone } from '../utils/phoneUtils';
@@ -184,7 +186,8 @@ const STORAGE_KEYS = {
   ADMIN_SESSION: 'souq_shoghol_admin_auth_v1',
   USER_PUBLISH_HISTORY: 'souq_shoghol_user_published_v1',
   AUDIT_LOGS: 'souq_shoghol_audit_logs_v1',
-  NOTIFICATIONS: 'souq_shoghol_notifications_v1'
+  NOTIFICATIONS: 'souq_shoghol_notifications_v1',
+  JOB_ALERTS: 'souq_shoghol_job_alerts_v1'
 };
 
 function getFromStorage<T>(key: string, defaultValue: T): T {
@@ -1300,6 +1303,8 @@ export async function submitJobApplication(data: {
     };
   }
 
+  let remainingApplyCredits: number | undefined = undefined;
+
   // If paid via wallet, skip credit deduction
   if (!data.paidViaWallet) {
     // Check seeker application credit (1,500 IQD per application)
@@ -1319,6 +1324,7 @@ export async function submitJobApplication(data: {
     current.updatedAt = Date.now();
     balances[code] = current;
     saveToStorage(STORAGE_KEYS.BALANCES, balances);
+    remainingApplyCredits = current.applyCredits;
   }
 
   // Record application with structured snapshot (supports application without CV - Point 14)
@@ -1374,7 +1380,7 @@ export async function submitJobApplication(data: {
   return {
     success: true,
     employerPhone: targetJob.phone,
-    remainingCredits: current.applyCredits
+    remainingCredits: remainingApplyCredits
   };
 }
 
@@ -2390,4 +2396,222 @@ export async function fetchSavedAds(userId?: string): Promise<Ad[]> {
   if (savedIds.length === 0) return [];
   const allAds = await fetchAds();
   return allAds.filter(a => savedIds.includes(a.id));
+}
+
+// ---------------- EMAIL JOB ALERTS ----------------
+
+/**
+ * Checks if a specific job ad matches the criteria of a job alert.
+ */
+export function doesJobMatchAlert(job: Ad, alert: Partial<JobAlert>): boolean {
+  if (job.type !== 'job' || job.status !== 'approved') return false;
+
+  // Keyword check
+  if (alert.keyword && alert.keyword.trim()) {
+    const kw = alert.keyword.trim().toLowerCase();
+    const searchable = [
+      job.title || '',
+      job.description || '',
+      job.organizationName || '',
+      job.requirements || '',
+      job.jobType || ''
+    ].join(' ').toLowerCase();
+
+    if (!searchable.includes(kw)) {
+      return false;
+    }
+  }
+
+  // Job category / type check
+  if (alert.jobType && alert.jobType !== 'الكل') {
+    if (job.jobType !== alert.jobType) {
+      return false;
+    }
+  }
+
+  // Province check
+  if (alert.province && alert.province !== 'الكل') {
+    if (job.province !== alert.province) {
+      return false;
+    }
+  }
+
+  // District check
+  if (alert.district && alert.district !== 'الكل') {
+    if (job.district !== alert.district) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Searches existing approved jobs that match a job alert's parameters.
+ */
+export async function findMatchingJobsForAlert(alert: Partial<JobAlert>): Promise<Ad[]> {
+  try {
+    const allAds = await fetchAds('job');
+    return allAds.filter(ad => doesJobMatchAlert(ad, alert));
+  } catch (err) {
+    console.error('Error finding matching jobs for alert:', err);
+    return [];
+  }
+}
+
+/**
+ * Fetches all saved email job alerts for a given user or email.
+ */
+export async function fetchJobAlerts(email?: string, userId?: string): Promise<JobAlert[]> {
+  initLocalStorage();
+  let localAlerts = getFromStorage<JobAlert[]>(STORAGE_KEYS.JOB_ALERTS, []);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      const snap = await getDocs(collection(db, 'jobAlerts'));
+      const fbAlerts: JobAlert[] = [];
+      snap.forEach((docSnap) => {
+        fbAlerts.push(docSnap.data() as JobAlert);
+      });
+      if (fbAlerts.length > 0) {
+        // Merge with local
+        const mergedMap = new Map<string, JobAlert>();
+        localAlerts.forEach(a => mergedMap.set(a.id, a));
+        fbAlerts.forEach(a => mergedMap.set(a.id, a));
+        localAlerts = Array.from(mergedMap.values());
+        saveToStorage(STORAGE_KEYS.JOB_ALERTS, localAlerts);
+      }
+    } catch (err) {
+      console.warn('Could not fetch jobAlerts from Firestore, using local fallback:', err);
+    }
+  }
+
+  if (userId) {
+    return localAlerts.filter(a => a.userId === userId || (email && a.email.toLowerCase() === email.toLowerCase()));
+  }
+  if (email) {
+    return localAlerts.filter(a => a.email.toLowerCase() === email.toLowerCase());
+  }
+
+  return localAlerts;
+}
+
+/**
+ * Creates or updates an email job alert.
+ */
+export async function saveJobAlert(
+  alertData: Omit<JobAlert, 'id' | 'createdAt' | 'matchCount'>
+): Promise<{ success: boolean; alert: JobAlert; matchedJobs: Ad[] }> {
+  initLocalStorage();
+
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!alertData.email || !emailRegex.test(alertData.email.trim())) {
+    throw new Error('يرجى إدخال عنوان بريد إلكتروني صحيح.');
+  }
+
+  const existing = getFromStorage<JobAlert[]>(STORAGE_KEYS.JOB_ALERTS, []);
+  
+  // Calculate matched jobs right away
+  const matchedJobs = await findMatchingJobsForAlert(alertData);
+
+  const newAlert: JobAlert = {
+    ...alertData,
+    id: `alert_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    email: alertData.email.trim().toLowerCase(),
+    active: alertData.active ?? true,
+    frequency: alertData.frequency || 'instant',
+    matchCount: matchedJobs.length,
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+
+  const updated = [newAlert, ...existing.filter(a => a.id !== newAlert.id)];
+  saveToStorage(STORAGE_KEYS.JOB_ALERTS, updated);
+
+  // Firestore sync
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await setDoc(doc(db, 'jobAlerts', newAlert.id), cleanForFirestore(newAlert));
+    } catch (err) {
+      console.warn('Error saving jobAlert to Firestore:', err);
+    }
+  }
+
+  return { success: true, alert: newAlert, matchedJobs };
+}
+
+/**
+ * Toggles an alert active/paused state.
+ */
+export async function toggleJobAlertActive(alertId: string, active: boolean): Promise<boolean> {
+  initLocalStorage();
+  const list = getFromStorage<JobAlert[]>(STORAGE_KEYS.JOB_ALERTS, []);
+  const target = list.find(a => a.id === alertId);
+  if (target) {
+    target.active = active;
+    target.updatedAt = Date.now();
+    saveToStorage(STORAGE_KEYS.JOB_ALERTS, list);
+  }
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await updateDoc(doc(db, 'jobAlerts', alertId), {
+        active,
+        updatedAt: Date.now()
+      });
+    } catch (err) {
+      console.warn('Error updating jobAlert in Firestore:', err);
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Deletes a job alert.
+ */
+export async function deleteJobAlert(alertId: string): Promise<boolean> {
+  initLocalStorage();
+  const list = getFromStorage<JobAlert[]>(STORAGE_KEYS.JOB_ALERTS, []);
+  const updated = list.filter(a => a.id !== alertId);
+  saveToStorage(STORAGE_KEYS.JOB_ALERTS, updated);
+
+  if (isLiveFirebaseActive() && db) {
+    try {
+      await deleteDoc(doc(db, 'jobAlerts', alertId));
+    } catch (err) {
+      console.warn('Error deleting jobAlert from Firestore:', err);
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Simulates triggering an alert and sending a test email digest.
+ */
+export async function testTriggerJobAlert(
+  alert: JobAlert
+): Promise<{ sent: boolean; message: string; sampleJobs: Ad[]; emailSubject: string }> {
+  const matchedJobs = await findMatchingJobsForAlert(alert);
+  const sample = matchedJobs.slice(0, 5);
+
+  // Update lastNotifiedAt
+  await toggleJobAlertActive(alert.id, alert.active);
+  const list = getFromStorage<JobAlert[]>(STORAGE_KEYS.JOB_ALERTS, []);
+  const item = list.find(a => a.id === alert.id);
+  if (item) {
+    item.lastNotifiedAt = Date.now();
+    item.matchCount = matchedJobs.length;
+    saveToStorage(STORAGE_KEYS.JOB_ALERTS, list);
+  }
+
+  const emailSubject = `🔔 تنبيه وظائف سوق الشغل: تم العثور على (${matchedJobs.length}) وظيفة تطابق اهتماماتك`;
+
+  return {
+    sent: true,
+    message: `تم إرسال نموذج تنبيه تجريبي بنجاح إلى البريد: ${alert.email}`,
+    sampleJobs: sample,
+    emailSubject
+  };
 }

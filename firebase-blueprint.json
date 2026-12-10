@@ -81,6 +81,23 @@
         "timestamp": { "type": "number" }
       },
       "required": ["id", "action", "adminEmail", "timestamp"]
+    },
+    "JobAlert": {
+      "title": "JobAlert",
+      "description": "User email job subscription criteria",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string" },
+        "keyword": { "type": "string" },
+        "jobType": { "type": "string" },
+        "province": { "type": "string" },
+        "district": { "type": "string" },
+        "frequency": { "type": "string", "enum": ["instant", "daily", "weekly"] },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "email", "frequency", "active", "createdAt"]
     }
   },
   "firestore": {
@@ -103,6 +120,10 @@
     "/auditLogs/{logId}": {
       "schema": "AuditLog",
       "description": "System admin activity audit trail"
+    },
+    "/jobAlerts/{alertId}": {
+      "schema": "JobAlert",
+      "description": "User email subscription alerts for matching jobs"
     }
   }
 }

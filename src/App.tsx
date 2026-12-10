@@ -316,6 +316,7 @@ export default function App() {
                 onSelectAd={handleSelectAd}
                 onReportAd={(ad) => setReportAd(ad)}
                 settings={settings}
+                currentUser={currentUser}
               />
             )}
 
@@ -327,6 +328,7 @@ export default function App() {
                 onSelectAd={handleSelectAd}
                 onReportAd={(ad) => setReportAd(ad)}
                 settings={settings}
+                currentUser={currentUser}
               />
             )}
 
@@ -338,6 +340,7 @@ export default function App() {
                 onSelectAd={handleSelectAd}
                 onReportAd={(ad) => setReportAd(ad)}
                 settings={settings}
+                currentUser={currentUser}
               />
             )}
 
